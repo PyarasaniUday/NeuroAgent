@@ -28,3 +28,7 @@ backend/data/raw/uploads/
 # Local backup server files
 server.backup.js
 server.js.backup
+# Local user account data
+backend/data/users.json
+# Local EEG subject datasets
+backend/data/raw/

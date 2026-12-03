@@ -13,6 +13,7 @@ import { ICAAnalysis } from './pages/ICAAnalysis';
 import { ArtifactAI } from './pages/ArtifactAI';
 import { Reconstruction } from './pages/Reconstruction';
 import { QualityCheck } from './pages/QualityCheck';
+import { TotalRecord } from './pages/TotalRecord';
 import { Visualization } from './pages/Visualization';
 import { Reports } from './pages/Reports';
 import { Export } from './pages/Export';
@@ -135,6 +136,9 @@ export const App: React.FC = () => {
 
       case 'quality':
         return <QualityCheck />;
+
+      case 'totalrecord':
+        return <TotalRecord />;
 
       case 'visualization':
         return <Visualization />;

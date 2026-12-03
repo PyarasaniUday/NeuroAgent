@@ -32,7 +32,7 @@ const { spawn } = require('child_process');
 const nodemailer = require('nodemailer');
 const { createClient } = require('@supabase/supabase-js');
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 const PROJECT_ROOT = __dirname;
 const DATA_DIR = path.join(PROJECT_ROOT, 'backend', 'data');
@@ -45,10 +45,73 @@ const METADATA_DIR = path.join(DATA_DIR, 'metadata');
 
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
 
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SECRET_KEY
-);
+let supabase = null;
+try {
+  if (process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY) {
+    supabase = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_SECRET_KEY
+    );
+  }
+} catch (err) {
+  console.warn('⚠️ Supabase client initialization warning:', err.message);
+}
+
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+
+function loadLocalUsers() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (fs.existsSync(USERS_FILE)) {
+      const raw = fs.readFileSync(USERS_FILE, 'utf8');
+      return JSON.parse(raw);
+    }
+  } catch (err) {
+    console.error('Failed to read local users file:', err.message);
+  }
+  return [];
+}
+
+function saveLocalUsers(users) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Failed to write local users file:', err.message);
+  }
+}
+
+function findLocalUser(email) {
+  const normalized = normalizeEmail(email);
+  const users = loadLocalUsers();
+  return users.find(u => normalizeEmail(u.email) === normalized) || null;
+}
+
+function saveLocalUser(pendingUser) {
+  const users = loadLocalUsers();
+  const normalized = normalizeEmail(pendingUser.email);
+  const existingIndex = users.findIndex(u => normalizeEmail(u.email) === normalized);
+  const userRecord = {
+    id: pendingUser.id || (crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex')),
+    name: pendingUser.name || 'NeuroAgent User',
+    email: normalized,
+    password_hash: pendingUser.passwordHash || pendingUser.password_hash,
+    email_verified: true,
+    created_at: pendingUser.createdAt || pendingUser.created_at || new Date().toISOString(),
+  };
+
+  if (existingIndex >= 0) {
+    users[existingIndex] = { ...users[existingIndex], ...userRecord };
+  } else {
+    users.push(userRecord);
+  }
+  saveLocalUsers(users);
+  return userRecord;
+}
 
 const OTP_EXPIRY_MS = 5 * 60 * 1000;
 const OTP_RESEND_MS = 60 * 1000;
@@ -135,40 +198,60 @@ function verifyPassword(password, storedPassword) {
 async function findUser(email) {
   const normalizedEmail = normalizeEmail(email);
 
-  const { data, error } = await supabase
-    .from('users')
-    .select('id, name, email, password_hash, email_verified, created_at')
-    .eq('email', normalizedEmail)
-    .limit(1)
-    .maybeSingle();
+  if (supabase && process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY) {
+    try {
+      const { data, error } = await supabase
+        .from('users')
+        .select('id, name, email, password_hash, email_verified, created_at')
+        .eq('email', normalizedEmail)
+        .limit(1)
+        .maybeSingle();
 
-  if (error) {
-    console.error('Supabase findUser error:', error.message);
-    return null;
+      if (!error && data) {
+        return data;
+      }
+      if (error) {
+        console.warn(`⚠️ Supabase findUser query failed (${error.message}). Falling back to local store.`);
+      }
+    } catch (err) {
+      console.warn(`⚠️ Supabase findUser error (${err.message}). Falling back to local store.`);
+    }
   }
 
-  return data;
+  return findLocalUser(normalizedEmail);
 }
 
 async function createSupabaseUser(pendingUser) {
-  const { data, error } = await supabase
-    .from('users')
-    .insert({
-      name: pendingUser.name || 'NeuroAgent User',
-      email: normalizeEmail(pendingUser.email),
-      password_hash: pendingUser.passwordHash,
-      email_verified: true,
-      created_at: pendingUser.createdAt || new Date().toISOString(),
-    })
-    .select('id, name, email, password_hash, email_verified, created_at')
-    .single();
+  const normalizedEmail = normalizeEmail(pendingUser.email);
 
-  if (error) {
-    console.error('Supabase create user error:', error.message);
-    throw new Error(error.message);
+  if (supabase && process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY) {
+    try {
+      const { data, error } = await supabase
+        .from('users')
+        .insert({
+          name: pendingUser.name || 'NeuroAgent User',
+          email: normalizedEmail,
+          password_hash: pendingUser.passwordHash,
+          email_verified: true,
+          created_at: pendingUser.createdAt || new Date().toISOString(),
+        })
+        .select('id, name, email, password_hash, email_verified, created_at')
+        .single();
+
+      if (!error && data) {
+        saveLocalUser(data);
+        return data;
+      }
+      if (error) {
+        console.warn(`⚠️ Supabase create user error (${error.message}). Using local store fallback.`);
+      }
+    } catch (err) {
+      console.warn(`⚠️ Supabase create user error (${err.message}). Using local store fallback.`);
+    }
   }
 
-  return data;
+  console.log(`💾 Stored user "${pendingUser.name}" (${normalizedEmail}) in local fallback store.`);
+  return saveLocalUser(pendingUser);
 }
 
 function createSession(res, email) {
@@ -1137,6 +1220,7 @@ const server =
                     record.pendingUser
                   );
                 } catch (error) {
+                  console.error('Account creation error:', error);
                   sendJSON(
                     res,
                     500,
@@ -2717,6 +2801,61 @@ const server =
       }
 
       // ====================================================
+      // /api/multichannel
+      // Returns multichannel EEG samples for 'preprocessed' or
+      // 'reconstructed' FIF files using api_helper.py.
+      // Query params:
+      //   file=preprocessed|reconstructed
+      //   samples=<int>   (default 600)
+      //   channels=<comma-separated channel indices> (default all → 0…63)
+      // ====================================================
+
+      if (pathname === '/api/multichannel') {
+        const helperPath = path.join(PROJECT_ROOT, 'api_helper.py');
+
+        if (!fs.existsSync(helperPath)) {
+          sendJSON(res, 503, { error: 'api_helper.py not found', available: false });
+          return;
+        }
+
+        const fileType = url.searchParams.get('file') || 'preprocessed';
+        const samples  = url.searchParams.get('samples') || '600';
+        // Pass the channel list straight through; api_helper defaults to 0..63 when
+        // the index list exceeds the actual channel count so this is safe.
+        const channels = url.searchParams.get('channels') ||
+          Array.from({ length: 64 }, (_, i) => i).join(',');
+
+        const py = spawn('python', [
+          helperPath,
+          '--subject',   subject,
+          '--recording', recording,
+          '--file',      fileType,
+          '--samples',   samples,
+          '--channels',  channels,
+        ]);
+
+        let out = '';
+        let err = '';
+
+        py.stdout.on('data', d => { out += d; });
+        py.stderr.on('data', d => { err += d; });
+
+        py.on('close', code => {
+          if (code !== 0) {
+            sendJSON(res, 500, { error: 'Multichannel helper failed', details: err, available: false });
+          } else {
+            try {
+              sendJSON(res, 200, JSON.parse(out));
+            } catch (e) {
+              sendJSON(res, 500, { error: 'Invalid JSON from multichannel helper', raw: out.slice(0, 200), available: false });
+            }
+          }
+        });
+
+        return;
+      }
+
+      // ====================================================
       // /api/eeg-samples
       // ====================================================
 
@@ -2961,8 +3100,16 @@ const server =
   );
 
 // ========================================================
-// START SERVER
-// ========================================================
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`\n❌ Error: Port ${PORT} is already in use by another process.`);
+    console.error(`To kill the process using port ${PORT} in PowerShell, run:`);
+    console.error(`   Stop-Process -Id (Get-NetTCPConnection -LocalPort ${PORT}).OwningProcess -Force\n`);
+  } else {
+    console.error('Server error:', err);
+  }
+  process.exit(1);
+});
 
 server.listen(
   PORT,

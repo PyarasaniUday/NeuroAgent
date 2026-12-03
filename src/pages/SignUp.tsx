@@ -121,8 +121,7 @@ export const SignUp: React.FC<SignUpProps> = ({
           </div>
 
           <h1 className="text-2xl font-bold tracking-tight">
-          CREATE YOUR ACCOUNT  
-      </h1>
+          CREATE YOUR ACCOUNT</h1>
 
           <p className="text-gray-400 text-sm mt-2">
             Join NeuroAgent

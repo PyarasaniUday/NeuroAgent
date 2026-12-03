@@ -7,6 +7,7 @@ import {
   Bot,
   RefreshCw,
   ShieldCheck,
+  LayoutList,
   FileText,
   Download,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'ai', label: 'Artifact AI', icon: Bot },
   { id: 'reconstruction', label: 'Reconstruction', icon: RefreshCw },
   { id: 'quality', label: 'Quality Check', icon: ShieldCheck },
+  { id: 'totalrecord', label: 'Total Record', icon: LayoutList },
   { id: 'reports', label: 'Reports', icon: FileText },
   { id: 'export', label: 'Export', icon: Download },
 ];
