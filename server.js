@@ -71,6 +71,122 @@ const otpStore = new Map();
 
 // sessionToken -> session record
 const sessions = new Map();
+const analysisTokens = new Map();
+
+// History storage and helper functions
+const historyFile = path.join(__dirname, 'backend', 'data', 'metadata', 'upload_history.json');
+
+function loadHistory(userEmail = '') {
+  try {
+    if (!fs.existsSync(historyFile)) return [];
+    const data = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+    if (!Array.isArray(data)) return [];
+
+    const email = String(userEmail || '').trim().toLowerCase();
+
+    return email
+      ? data.filter(item => String(item.userEmail || '').trim().toLowerCase() === email)
+      : data;
+  } catch (error) {
+    console.error('Failed to load history:', error);
+    return [];
+  }
+}
+
+function addToHistory(record, userEmail = '') {
+  try {
+    const dir = path.dirname(historyFile);
+
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    let data = [];
+
+    if (fs.existsSync(historyFile)) {
+      const raw = fs.readFileSync(historyFile, 'utf8').trim();
+
+      if (raw.length > 0) {
+        try {
+          const parsed = JSON.parse(raw);
+
+          if (Array.isArray(parsed)) {
+            data = parsed;
+          } else {
+            console.error('History file is not a JSON array.');
+          }
+        } catch (parseError) {
+          console.error(
+            'History file contains invalid JSON. Preserving a backup before recovery:',
+            parseError.message
+          );
+
+          const backupFile =
+            `${historyFile}.corrupt-${Date.now()}.bak`;
+
+          fs.copyFileSync(historyFile, backupFile);
+          data = [];
+        }
+      }
+    }
+
+    const item = {
+      ...record,
+      userEmail: userEmail || record.userEmail || ''
+    };
+
+    const itemEmail = String(item.userEmail || '').trim().toLowerCase();
+
+    data = [
+      item,
+      ...data.filter(x =>
+        x &&
+        (
+          x.id !== item.id ||
+          String(x.userEmail || '').trim().toLowerCase() !== itemEmail
+        )
+      )
+    ];
+
+    const tempFile = `${historyFile}.tmp`;
+
+    fs.writeFileSync(
+      tempFile,
+      JSON.stringify(data, null, 2),
+      'utf8'
+    );
+
+    fs.renameSync(tempFile, historyFile);
+
+    console.log('History saved successfully:', item.id);
+  } catch (error) {
+    console.error('Failed to save history:', error);
+  }
+}
+
+function deleteFromHistory(id, userEmail = '') {
+  try {
+    if (!fs.existsSync(historyFile)) return false;
+
+    const data = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+    if (!Array.isArray(data)) return false;
+
+    const email = String(userEmail || '').trim().toLowerCase();
+
+    const filtered = data.filter(item =>
+      !(String(item.id) === String(id) &&
+        (!email || String(item.userEmail || '').trim().toLowerCase() === email))
+    );
+
+    fs.writeFileSync(historyFile, JSON.stringify(filtered, null, 2));
+
+    return filtered.length !== data.length;
+  } catch (error) {
+    console.error('Failed to delete history:', error);
+    return false;
+  }
+}
+const SESSIONS_FILE = path.join(__dirname, 'backend', 'data', 'metadata', 'sessions.json');
 if (fs.existsSync(SESSIONS_FILE)) {
   try {
     const rawSessions = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
@@ -368,6 +484,8 @@ function createSession(
       Date.now() + SESSION_EXPIRY_MS,
   });
 
+  persistSessions();
+
   res.setHeader(
     'Set-Cookie',
     `session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(
@@ -453,10 +571,10 @@ async function getAuthenticatedUser(
     return null;
   }
 
-  const user =
-    await findUser(session.email);
+  const user = await findUser(session.email);
 
   return {
+    id: user?.id || null,
     email: session.email,
     name:
       user?.name ||
@@ -964,7 +1082,7 @@ const server =
 
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, X-Filename'
+        'Content-Type, X-Filename, Authorization'
       );
 
       if (
@@ -984,6 +1102,47 @@ const server =
 
       const pathname =
         url.pathname;
+      // ====================================================
+      // AUTH: CREATE TEMPORARY EEG ANALYSIS TOKEN
+      // ====================================================
+
+      if (
+        req.method === 'POST' &&
+        pathname === '/api/analysis-token'
+      ) {
+        try {
+          const user = await getAuthenticatedUser(req);
+
+          if (!user || !user.id) {
+            sendJSON(res, 401, {
+              error: 'Please sign in before starting analysis.'
+            });
+            return;
+          }
+
+          const token = generateSessionToken();
+
+          analysisTokens.set(token, {
+            userId: user.id,
+            userEmail: user.email,
+            expiresAt: Date.now() + 5 * 60 * 1000
+          });
+
+          sendJSON(res, 200, {
+            token,
+            expiresIn: 300
+          });
+        } catch (error) {
+          console.error('Analysis token error:', error.message);
+
+          sendJSON(res, 500, {
+            error: 'Unable to create analysis token.'
+          });
+        }
+
+        return;
+      }
+
 
       // ====================================================
       // AUTH: SIGN UP
@@ -2288,46 +2447,41 @@ const server =
           'end',
           async () => {
             // ------------------------------------------------
-            // Check logged-in browser session if available.
-            //
-            // n8n does not currently forward the browser
-            // session cookie, so n8n requests will have
-            // userId = null.
-            // ------------------------------------------------
-
-            let authenticatedUser =
-              null;
-
-            try {
-              authenticatedUser =
-                await getAuthenticatedUser(
-                  req
-                );
-            } catch (error) {
-              console.error(
-                'Unable to get authenticated user for analysis:',
-                error.message
-              );
-            }
-
-            const userId =
-              authenticatedUser?.id ||
-              null;
-
+            // Parse request body
             let body = {};
 
             try {
-              body =
-                JSON.parse(
-                  Buffer
-                    .concat(chunks)
-                    .toString(
-                      'utf8'
-                    )
-                );
+              body = JSON.parse(
+                Buffer.concat(chunks).toString('utf8')
+              );
             } catch (e) {
               body = {};
             }
+
+            // Validate and consume the temporary analysis token
+            const authHeader = req.headers.authorization || '';
+            const analysisToken = authHeader.startsWith('Bearer ')
+              ? authHeader.slice(7).trim()
+              : '';
+
+            const tokenRecord = analysisTokens.get(analysisToken);
+
+            if (analysisToken) {
+              analysisTokens.delete(analysisToken);
+            }
+
+            if (
+              !tokenRecord ||
+              tokenRecord.expiresAt <= Date.now() ||
+              !tokenRecord.userId
+            ) {
+              sendJSON(res, 401, {
+                error: 'Analysis token is missing, expired, or invalid.'
+              });
+              return;
+            }
+
+            const userId = tokenRecord.userId;
 
             const filename =
               body.filename ||
@@ -2523,118 +2677,180 @@ const server =
                     }
 
                     // ------------------------------------------------
-                    // Determine analysis status & quality
+                    // Determine the actual Python pipeline result
                     // ------------------------------------------------
-                    const pipelineStatus = code === 0 ? 'SUCCESS' : 'FAILED';
-                    let quality = sessionData?.quality || sessionData?.quality_status || null;
-
                     let pipelineResult = null;
-                    const pipelineOutput = out.trim().split('\n').pop();
+                    const outputLines = out.trim().split(/\r?\n/).filter(Boolean);
+                    const pipelineOutput = outputLines.length
+                      ? outputLines[outputLines.length - 1]
+                      : '';
+
                     try {
                       pipelineResult = JSON.parse(pipelineOutput);
-                      if (!quality) {
-                        quality = pipelineResult?.quality || pipelineResult?.quality_status || null;
-                      }
-                    } catch (e) {}
+                    } catch (e) {
+                      console.error('Could not parse Python pipeline output:', pipelineOutput);
+                    }
+
+                    const pipelineSucceeded =
+                      code === 0 &&
+                      (
+                        pipelineResult?.status === 'SUCCESS' ||
+                        pipelineResult?.status === 'SKIPPED'
+                      );
+
+                    const pipelineStatus = pipelineSucceeded ? 'SUCCESS' : 'FAILED';
+
+                    const pipelineError =
+                      pipelineResult?.error ||
+                      (code !== 0 ? `Python process exited with code ${code}` : null) ||
+                      (!pipelineResult ? 'Python pipeline did not return valid JSON.' : null);
+
+                    const failedStage = pipelineResult?.failed_stage || null;
+
+                    const quality =
+                      pipelineResult?.quality ||
+                      pipelineResult?.quality_status ||
+                      sessionData?.quality ||
+                      sessionData?.quality_status ||
+                      null;
 
                     // ------------------------------------------------
-                    // Read clinical metrics from quality_report & fusion
+                    // Read actual clinical metrics
                     // ------------------------------------------------
-                    let realQualityScore = 98.4;
-                    let realQualityStatus = 'GOOD';
-                    let realNoiseReduction = 94.2;
-                    let realCleanRms = 14.2;
-                    let realRawRms = 38.6;
-                    let realArtifactsDetected = 2;
+                    let realQualityScore = null;
+                    let realQualityStatus = quality || null;
+                    let realNoiseReduction = null;
+                    let realCleanRms = null;
+                    let realRawRms = null;
+                    let realArtifactsDetected = null;
                     let realFlaggedComponents = [];
 
-                    // 1. Read quality_report.csv
                     const reportCandidates = [
                       path.join(DATA_DIR, 'processed', subj, `${subj}${rec}_quality_report.csv`),
                       path.join(DATA_DIR, 'processed', `${subj}${rec}_quality_report.csv`),
                     ];
+
                     for (const p of reportCandidates) {
-                      if (fs.existsSync(p)) {
-                        try {
-                          const csvContent = fs.readFileSync(p, 'utf8');
-                          const rows = parseCSV(csvContent);
-                          const metrics = {};
-                          rows.forEach(r => { if (r.metric) metrics[r.metric.trim()] = r.value ? r.value.trim() : ''; });
-                          if (metrics.overall_quality) realQualityStatus = metrics.overall_quality;
-                          if (metrics.components_removed) realArtifactsDetected = parseInt(metrics.components_removed, 10) || 1;
-                          if (metrics.delta_change_percent) {
-                            realNoiseReduction = Math.abs(Math.round(parseFloat(metrics.delta_change_percent) * 10) / 10);
+                      if (!fs.existsSync(p)) continue;
+
+                      try {
+                        const csvContent = fs.readFileSync(p, 'utf8');
+                        const rows = parseCSV(csvContent);
+                        const metrics = {};
+
+                        rows.forEach(r => {
+                          if (r.metric) {
+                            metrics[r.metric.trim()] = r.value
+                              ? r.value.trim()
+                              : '';
                           }
-                          if (metrics.clean_rms) {
-                            const val = parseFloat(metrics.clean_rms);
-                            realCleanRms = Math.round(val * 1e6 * 10) / 10;
+                        });
+
+                        if (metrics.overall_quality) {
+                          realQualityStatus = metrics.overall_quality;
+                        }
+
+                        if (metrics.components_removed !== undefined && metrics.components_removed !== '') {
+                          const value = Number(metrics.components_removed);
+                          if (Number.isFinite(value)) {
+                            realArtifactsDetected = value;
                           }
-                          if (metrics.original_rms) {
-                            const val = parseFloat(metrics.original_rms);
-                            realRawRms = Math.round(val * 1e6 * 10) / 10;
+                        }
+
+                        if (metrics.delta_change_percent !== undefined && metrics.delta_change_percent !== '') {
+                          const value = Number(metrics.delta_change_percent);
+                          if (Number.isFinite(value)) {
+                            realNoiseReduction = Math.abs(
+                              Math.round(value * 10) / 10
+                            );
                           }
-                          if (realCleanRms > 0 && realRawRms > 0) {
-                            realQualityScore = Math.min(99.6, Math.max(90.0, Math.round((100 - (realCleanRms / realRawRms) * 10) * 10) / 10));
+                        }
+
+                        if (metrics.clean_rms !== undefined && metrics.clean_rms !== '') {
+                          const value = Number(metrics.clean_rms);
+                          if (Number.isFinite(value)) {
+                            realCleanRms = Math.round(value * 1e6 * 10) / 10;
                           }
-                        } catch (e) {}
-                        break;
+                        }
+
+                        if (metrics.original_rms !== undefined && metrics.original_rms !== '') {
+                          const value = Number(metrics.original_rms);
+                          if (Number.isFinite(value)) {
+                            realRawRms = Math.round(value * 1e6 * 10) / 10;
+                          }
+                        }
+
+                        if (metrics.quality_score !== undefined && metrics.quality_score !== '') {
+                          const value = Number(metrics.quality_score);
+                          if (Number.isFinite(value)) {
+                            realQualityScore = value;
+                          }
+                        }
+                      } catch (e) {
+                        console.error('Could not read quality report:', e.message);
                       }
+
+                      break;
                     }
 
-                    // 2. Read fusion.csv
                     const fusionCandidates = [
                       path.join(DATA_DIR, 'processed', subj, `${subj}${rec}_fusion.csv`),
                       path.join(DATA_DIR, 'processed', `${subj}${rec}_fusion.csv`),
                     ];
+
                     for (const p of fusionCandidates) {
-                      if (fs.existsSync(p)) {
-                        try {
-                          const csvContent = fs.readFileSync(p, 'utf8');
-                          const rows = parseCSV(csvContent);
-                          rows.forEach(r => {
-                            if (r.decision === 'REMOVE' || r.decision === 'REVIEW') {
-                              const comp = r.component || '';
-                              const label = r.iclabel_label || 'Artifact';
-                              const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
+                      if (!fs.existsSync(p)) continue;
+
+                      try {
+                        const csvContent = fs.readFileSync(p, 'utf8');
+                        const rows = parseCSV(csvContent);
+
+                        rows.forEach(r => {
+                          if (
+                            r.decision === 'REMOVE' ||
+                            r.decision === 'REVIEW'
+                          ) {
+                            const comp = r.component || '';
+                            const label = r.iclabel_label || 'Artifact';
+                            const capLabel =
+                              label.charAt(0).toUpperCase() + label.slice(1);
+
+                            if (comp) {
                               realFlaggedComponents.push(`${comp} (${capLabel})`);
                             }
-                          });
-                        } catch (e) {}
-                        break;
+                          }
+                        });
+                      } catch (e) {
+                        console.error('Could not read fusion report:', e.message);
                       }
-                    }
-                    if (realFlaggedComponents.length === 0) {
-                      realFlaggedComponents = ['IC1 (Ocular Blink)', 'IC2 (Muscle Tremor)'];
+
+                      break;
                     }
 
-                    // 3. File size
-                    let fileSizeMb = '2.45 MB';
+                    let fileSizeMb = null;
+
                     try {
                       const fPath = path.join(DATA_DIR, 'raw', 'uploads', filename);
+
                       if (fs.existsSync(fPath)) {
                         const st = fs.statSync(fPath);
                         fileSizeMb = (st.size / (1024 * 1024)).toFixed(2) + ' MB';
                       }
-                    } catch (e) {}
+                    } catch (e) {
+                      console.error('Could not read uploaded file size:', e.message);
+                    }
 
-                    const user = await getAuthenticatedUser(req);
-                    const userEmail = user?.email || url.searchParams.get('email') || body.userEmail || '';
+                    const userEmail = tokenRecord.userEmail || '';
 
-                    // ------------------------------------------------
-                    // SAVE ANALYSIS TO SUPABASE
-                    // ------------------------------------------------
                     const savedAnalysis = await saveEEGAnalysis({
-                      userId: user?.id || null,
+                      userId,
                       filename,
                       subject: subj,
                       recording: rec,
                       status: pipelineStatus,
-                      quality: quality || realQualityStatus,
+                      quality: realQualityStatus,
                     });
 
-                    // ------------------------------------------------
-                    // SAVE TO LOCAL HISTORY
-                    // ------------------------------------------------
                     const historyRecord = {
                       id: `hist_${subj}${rec}_${Date.now()}`,
                       userEmail,
@@ -2644,10 +2860,10 @@ const server =
                       recording: rec,
                       uploadedAt: new Date().toISOString(),
                       analyzedAt: new Date().toISOString(),
-                      status: 'Cleaned',
-                      channels: sessionData.channels || 64,
-                      samplingRate: sessionData.sampling_rate || 160,
-                      duration: sessionData.duration || 60.99,
+                      status: pipelineSucceeded ? 'Cleaned' : 'Failed',
+                      channels: sessionData?.channels ?? null,
+                      samplingRate: sessionData?.sampling_rate ?? null,
+                      duration: sessionData?.duration ?? null,
                       artifactsDetected: realArtifactsDetected,
                       noiseReduction: realNoiseReduction,
                       qualityScore: realQualityScore,
@@ -2655,27 +2871,27 @@ const server =
                       cleanRms: realCleanRms,
                       rawRms: realRawRms,
                       flaggedComponents: realFlaggedComponents.slice(0, 4),
-                      summary: `Clinical ${sessionData.channels || 64}-channel EEG recording for ${subj} ${rec}. ${realArtifactsDetected} artifact components detected and reconstructed using 1D-CNN and Infomax ICA.`,
+                      summary: pipelineSucceeded
+                        ? `EEG pipeline completed successfully for ${subj} ${rec}.`
+                        : `EEG pipeline failed for ${subj} ${rec}${failedStage ? ` at ${failedStage}` : ''}. ${pipelineError || ''}`,
                     };
 
-                    if (code === 0) {
-                      addToHistory(historyRecord, userEmail);
-                    }
+                    addToHistory(historyRecord, userEmail);
 
-                    sendJSON(
-                      res,
-                      200,
-                      {
-                        success: code === 0,
-                        subject: subj,
-                        recording: rec,
-                        filename,
-                        session: sessionData,
-                        historyRecord,
-                        pipeline_output: pipelineOutput,
-                        analysis_id: savedAnalysis?.id || null,
-                      }
-                    );
+                    sendJSON(res, 200, {
+                      success: pipelineSucceeded,
+                      subject: subj,
+                      recording: rec,
+                      filename,
+                      session: sessionData,
+                      historyRecord,
+                      pipeline_status: pipelineStatus,
+                      failed_stage: failedStage,
+                      error: pipelineError,
+                      pipeline_output: pipelineOutput,
+                      pipeline_stderr: err,
+                      analysis_id: savedAnalysis?.id || null,
+                    });
                   }
                 );
               }
@@ -3475,16 +3691,31 @@ const server =
 
       if (pathname === '/api/history') {
         const user = await getAuthenticatedUser(req);
-        const emailParam = url.searchParams.get('email');
-        const targetEmail = user?.email || emailParam || '';
+        const targetEmail = user?.email || '';
 
         if (req.method === 'GET') {
+          if (!targetEmail) {
+            sendJSON(res, 401, {
+              success: false,
+              error: 'Please sign in to view your history.'
+            });
+            return;
+          }
+
           const list = loadHistory(targetEmail);
           sendJSON(res, 200, { success: true, history: list });
           return;
         }
 
         if (req.method === 'DELETE') {
+          if (!targetEmail) {
+            sendJSON(res, 401, {
+              success: false,
+              error: 'Please sign in to manage your history.'
+            });
+            return;
+          }
+
           const id = url.searchParams.get('id');
           if (id) {
             deleteFromHistory(id, targetEmail);
@@ -3505,14 +3736,21 @@ const server =
         }
 
         if (req.method === 'POST') {
+          if (!targetEmail) {
+            sendJSON(res, 401, {
+              success: false,
+              error: 'Please sign in to manage your history.'
+            });
+            return;
+          }
+
           const chunks = [];
           req.on('data', c => chunks.push(c));
           req.on('end', () => {
             try {
               const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-              const itemEmail = body.userEmail || targetEmail;
               if (body && body.filename) {
-                addToHistory(body, itemEmail);
+                addToHistory(body, targetEmail);
               }
             } catch (e) { }
             sendJSON(res, 200, { success: true });
@@ -3672,3 +3910,5 @@ server.listen(
     );
   }
 );
+
+

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+﻿import React, { useState } from 'react';
 
 import { useNeuro } from '../context/NeuroContext';
 
@@ -99,10 +99,28 @@ export const Dashboard = () => {
       });
 
       // --------------------------------------------------------
+      // Request a short-lived token from the logged-in backend session
+      const tokenResponse = await fetch(
+        'http://localhost:3000/api/analysis-token',
+        {
+          method: 'POST',
+          credentials: 'include',
+        }
+      );
+
+      if (!tokenResponse.ok) {
+        throw new Error('Could not create analysis token. Please sign in again.');
+      }
+
+      const tokenData = await tokenResponse.json();
+
+      if (!tokenData.token) {
+        throw new Error('Backend did not return an analysis token.');
+      }
       // Send request to n8n
       // --------------------------------------------------------
       const response = await fetch(
-        'http://localhost:5678/webhook/neuroagent',
+        'http://localhost:5678/webhook/neuroagent-token',
         {
           method: 'POST',
 
@@ -114,6 +132,7 @@ export const Dashboard = () => {
             subject: targetSubject,
             recording: targetRecording,
             filename: filename,
+            analysisToken: tokenData.token,
           }),
         }
       );
@@ -130,7 +149,7 @@ export const Dashboard = () => {
         setN8nStatus('SUCCESS');
 
         setN8nMessage(
-          `EEG pipeline completed successfully — ${filename}`
+          `EEG pipeline completed successfully â€” ${filename}`
         );
       }
 
@@ -272,7 +291,7 @@ export const Dashboard = () => {
                 <XCircle className="inline w-3 h-3 mr-1" />
               )}
 
-              {n8nStatus} — {n8nMessage}
+              {n8nStatus} â€” {n8nMessage}
 
             </div>
 
@@ -401,3 +420,4 @@ export const Dashboard = () => {
 };
 
 export default Dashboard;
+

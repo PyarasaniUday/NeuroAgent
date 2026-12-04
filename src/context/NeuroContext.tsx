@@ -1,3 +1,4 @@
+
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import {
   EEGSession,
@@ -36,7 +37,7 @@ interface NeuroContextType {
   processingProgress: number;
   processingStage: string;
   humanDecisions: Record<string, DecisionType>;
-  
+
   uploadedFile: File | null;
   uploadedFileName: string | null;
   setUploadedFile: (file: File | null) => void;
@@ -169,9 +170,29 @@ export const NeuroProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setProcessingStage('Executing Backend ML & ICA Pipeline...');
       setProcessingProgress(65);
 
+      // Request a fresh, short-lived authentication token
+      const tokenRes = await fetch('/api/analysis-token', {
+        method: 'POST',
+        credentials: 'include',
+      });
+
+      if (!tokenRes.ok) {
+        throw new Error('Could not create analysis token. Please sign in again.');
+      }
+
+      const tokenData = await tokenRes.json();
+
+      if (!tokenData.token) {
+        throw new Error('Backend did not return an analysis token.');
+      }
+
+      // Send the token with the actual EEG analysis request
       const runRes = await fetch('/api/run-analysis', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${tokenData.token}`,
+        },
         credentials: 'include',
         body: JSON.stringify({
           filename,
@@ -192,6 +213,9 @@ export const NeuroProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         await refreshAll(runData.subject || targetSubj, runData.recording || targetRec);
         setProcessingProgress(100);
         return true;
+      } else {
+        const errorData = await runRes.json().catch(() => ({}));
+        throw new Error(errorData.error || `Analysis request failed (${runRes.status}).`);
       }
     } catch (err) {
       console.error('runAnalysis error:', err);
