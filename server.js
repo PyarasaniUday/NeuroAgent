@@ -15,6 +15,10 @@
  * - Temporary in-memory OTP storage
  * - Temporary in-memory sessions
  *
+ * Database:
+ * - Supabase users table
+ * - Supabase eeg_analyses table
+ *
  * NOTE:
  * EEG APIs remain unauthenticated so the existing n8n
  * NeuroAgent automation continues to work.
@@ -32,90 +36,34 @@ const { spawn } = require('child_process');
 const nodemailer = require('nodemailer');
 const { createClient } = require('@supabase/supabase-js');
 
-const PORT = Number(process.env.PORT) || 3000;
-
+const PORT = 3000;
 const PROJECT_ROOT = __dirname;
 const DATA_DIR = path.join(PROJECT_ROOT, 'backend', 'data');
 const PROCESSED_DIR = path.join(DATA_DIR, 'processed');
 const METADATA_DIR = path.join(DATA_DIR, 'metadata');
 
 // ========================================================
-// AUTHENTICATION CONFIGURATION
+// AUTHENTICATION / SUPABASE CONFIGURATION
 // ========================================================
 
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
+const FRONTEND_ORIGIN =
+  process.env.FRONTEND_ORIGIN ||
+  'http://localhost:5173';
 
-let supabase = null;
-try {
-  if (process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY) {
-    supabase = createClient(
-      process.env.SUPABASE_URL,
-      process.env.SUPABASE_SECRET_KEY
-    );
-  }
-} catch (err) {
-  console.warn('⚠️ Supabase client initialization warning:', err.message);
-}
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SECRET_KEY
+);
 
-const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const OTP_EXPIRY_MS =
+  5 * 60 * 1000;
 
-function loadLocalUsers() {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    if (fs.existsSync(USERS_FILE)) {
-      const raw = fs.readFileSync(USERS_FILE, 'utf8');
-      return JSON.parse(raw);
-    }
-  } catch (err) {
-    console.error('Failed to read local users file:', err.message);
-  }
-  return [];
-}
+const OTP_RESEND_MS =
+  60 * 1000;
 
-function saveLocalUsers(users) {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2), 'utf8');
-  } catch (err) {
-    console.error('Failed to write local users file:', err.message);
-  }
-}
+const SESSION_EXPIRY_MS =
+  24 * 60 * 60 * 1000;
 
-function findLocalUser(email) {
-  const normalized = normalizeEmail(email);
-  const users = loadLocalUsers();
-  return users.find(u => normalizeEmail(u.email) === normalized) || null;
-}
-
-function saveLocalUser(pendingUser) {
-  const users = loadLocalUsers();
-  const normalized = normalizeEmail(pendingUser.email);
-  const existingIndex = users.findIndex(u => normalizeEmail(u.email) === normalized);
-  const userRecord = {
-    id: pendingUser.id || (crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex')),
-    name: pendingUser.name || 'NeuroAgent User',
-    email: normalized,
-    password_hash: pendingUser.passwordHash || pendingUser.password_hash,
-    email_verified: true,
-    created_at: pendingUser.createdAt || pendingUser.created_at || new Date().toISOString(),
-  };
-
-  if (existingIndex >= 0) {
-    users[existingIndex] = { ...users[existingIndex], ...userRecord };
-  } else {
-    users.push(userRecord);
-  }
-  saveLocalUsers(users);
-  return userRecord;
-}
-
-const OTP_EXPIRY_MS = 5 * 60 * 1000;
-const OTP_RESEND_MS = 60 * 1000;
-const SESSION_EXPIRY_MS = 24 * 60 * 60 * 1000;
 const MAX_OTP_ATTEMPTS = 5;
 
 // email -> OTP record
@@ -123,66 +71,249 @@ const otpStore = new Map();
 
 // sessionToken -> session record
 const sessions = new Map();
+const analysisTokens = new Map();
 
-// Gmail SMTP
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST || 'smtp.gmail.com',
-  port: Number(process.env.SMTP_PORT || 465),
-  secure: String(process.env.SMTP_SECURE || 'true') === 'true',
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-});
+// History storage and helper functions
+const historyFile = path.join(__dirname, 'backend', 'data', 'metadata', 'upload_history.json');
+
+function loadHistory(userEmail = '') {
+  try {
+    if (!fs.existsSync(historyFile)) return [];
+    const data = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+    if (!Array.isArray(data)) return [];
+
+    const email = String(userEmail || '').trim().toLowerCase();
+
+    return email
+      ? data.filter(item => String(item.userEmail || '').trim().toLowerCase() === email)
+      : data;
+  } catch (error) {
+    console.error('Failed to load history:', error);
+    return [];
+  }
+}
+
+function addToHistory(record, userEmail = '') {
+  try {
+    const dir = path.dirname(historyFile);
+
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    let data = [];
+
+    if (fs.existsSync(historyFile)) {
+      const raw = fs.readFileSync(historyFile, 'utf8').trim();
+
+      if (raw.length > 0) {
+        try {
+          const parsed = JSON.parse(raw);
+
+          if (Array.isArray(parsed)) {
+            data = parsed;
+          } else {
+            console.error('History file is not a JSON array.');
+          }
+        } catch (parseError) {
+          console.error(
+            'History file contains invalid JSON. Preserving a backup before recovery:',
+            parseError.message
+          );
+
+          const backupFile =
+            `${historyFile}.corrupt-${Date.now()}.bak`;
+
+          fs.copyFileSync(historyFile, backupFile);
+          data = [];
+        }
+      }
+    }
+
+    const item = {
+      ...record,
+      userEmail: userEmail || record.userEmail || ''
+    };
+
+    const itemEmail = String(item.userEmail || '').trim().toLowerCase();
+
+    data = [
+      item,
+      ...data.filter(x =>
+        x &&
+        (
+          x.id !== item.id ||
+          String(x.userEmail || '').trim().toLowerCase() !== itemEmail
+        )
+      )
+    ];
+
+    const tempFile = `${historyFile}.tmp`;
+
+    fs.writeFileSync(
+      tempFile,
+      JSON.stringify(data, null, 2),
+      'utf8'
+    );
+
+    fs.renameSync(tempFile, historyFile);
+
+    console.log('History saved successfully:', item.id);
+  } catch (error) {
+    console.error('Failed to save history:', error);
+  }
+}
+
+function deleteFromHistory(id, userEmail = '') {
+  try {
+    if (!fs.existsSync(historyFile)) return false;
+
+    const data = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+    if (!Array.isArray(data)) return false;
+
+    const email = String(userEmail || '').trim().toLowerCase();
+
+    const filtered = data.filter(item =>
+      !(String(item.id) === String(id) &&
+        (!email || String(item.userEmail || '').trim().toLowerCase() === email))
+    );
+
+    fs.writeFileSync(historyFile, JSON.stringify(filtered, null, 2));
+
+    return filtered.length !== data.length;
+  } catch (error) {
+    console.error('Failed to delete history:', error);
+    return false;
+  }
+}
+const SESSIONS_FILE = path.join(__dirname, 'backend', 'data', 'metadata', 'sessions.json');
+if (fs.existsSync(SESSIONS_FILE)) {
+  try {
+    const rawSessions = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
+    for (const [t, s] of Object.entries(rawSessions)) {
+      if (s && s.expiresAt > Date.now()) {
+        sessions.set(t, s);
+      }
+    }
+  } catch (e) { }
+}
+
+function persistSessions() {
+  try {
+    const obj = {};
+    for (const [t, s] of sessions.entries()) {
+      if (s && s.expiresAt > Date.now()) {
+        obj[t] = s;
+      }
+    }
+    fs.writeFileSync(SESSIONS_FILE, JSON.stringify(obj, null, 2), 'utf8');
+  } catch (e) { }
+}
+
+// ========================================================
+// GMAIL SMTP
+// ========================================================
+
+const transporter =
+  nodemailer.createTransport({
+    host:
+      process.env.SMTP_HOST ||
+      'smtp.gmail.com',
+
+    port:
+      Number(
+        process.env.SMTP_PORT || 465
+      ),
+
+    secure:
+      String(
+        process.env.SMTP_SECURE || 'true'
+      ) === 'true',
+
+    auth: {
+      user: process.env.SMTP_USER,
+      pass: process.env.SMTP_PASS,
+    },
+  });
 
 // ========================================================
 // AUTH HELPERS
 // ========================================================
 
 function normalizeEmail(email) {
-  return String(email || '').trim().toLowerCase();
+  return String(email || '')
+    .trim()
+    .toLowerCase();
 }
 
 function isValidEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+    email
+  );
 }
 
 function generateOTP() {
-  return String(crypto.randomInt(100000, 1000000));
+  return String(
+    crypto.randomInt(100000, 1000000)
+  );
 }
 
 function generateSessionToken() {
-  return crypto.randomBytes(32).toString('hex');
+  return crypto
+    .randomBytes(32)
+    .toString('hex');
 }
 
 function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
+  const salt =
+    crypto
+      .randomBytes(16)
+      .toString('hex');
 
-  const hash = crypto
-    .scryptSync(password, salt, 64)
-    .toString('hex');
+  const hash =
+    crypto
+      .scryptSync(
+        password,
+        salt,
+        64
+      )
+      .toString('hex');
 
   return `${salt}:${hash}`;
 }
 
-function verifyPassword(password, storedPassword) {
+function verifyPassword(
+  password,
+  storedPassword
+) {
   try {
-    const parts = String(storedPassword).split(':');
+    const parts =
+      String(storedPassword)
+        .split(':');
 
     if (parts.length !== 2) {
       return false;
     }
 
     const salt = parts[0];
-    const storedHash = Buffer.from(parts[1], 'hex');
 
-    const derivedHash = crypto.scryptSync(
-      password,
-      salt,
-      64
-    );
+    const storedHash =
+      Buffer.from(
+        parts[1],
+        'hex'
+      );
 
-    if (storedHash.length !== derivedHash.length) {
+    const derivedHash =
+      crypto.scryptSync(
+        password,
+        salt,
+        64
+      );
+
+    if (
+      storedHash.length !==
+      derivedHash.length
+    ) {
       return false;
     }
 
@@ -195,66 +326,155 @@ function verifyPassword(password, storedPassword) {
   }
 }
 
+// ========================================================
+// FIND USER FROM SUPABASE
+// ========================================================
+
 async function findUser(email) {
-  const normalizedEmail = normalizeEmail(email);
+  const normalizedEmail =
+    normalizeEmail(email);
 
-  if (supabase && process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY) {
-    try {
-      const { data, error } = await supabase
-        .from('users')
-        .select('id, name, email, password_hash, email_verified, created_at')
-        .eq('email', normalizedEmail)
-        .limit(1)
-        .maybeSingle();
+  const {
+    data,
+    error,
+  } = await supabase
+    .from('users')
+    .select(
+      'id, name, email, password_hash, email_verified, created_at'
+    )
+    .eq(
+      'email',
+      normalizedEmail
+    )
+    .limit(1)
+    .maybeSingle();
 
-      if (!error && data) {
-        return data;
-      }
-      if (error) {
-        console.warn(`⚠️ Supabase findUser query failed (${error.message}). Falling back to local store.`);
-      }
-    } catch (err) {
-      console.warn(`⚠️ Supabase findUser error (${err.message}). Falling back to local store.`);
-    }
+  if (error) {
+    console.error(
+      'Supabase findUser error:',
+      error.message
+    );
+
+    return null;
   }
 
-  return findLocalUser(normalizedEmail);
+  return data;
 }
 
-async function createSupabaseUser(pendingUser) {
-  const normalizedEmail = normalizeEmail(pendingUser.email);
+// ========================================================
+// CREATE USER IN SUPABASE
+// ========================================================
 
-  if (supabase && process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY) {
-    try {
-      const { data, error } = await supabase
-        .from('users')
-        .insert({
-          name: pendingUser.name || 'NeuroAgent User',
-          email: normalizedEmail,
-          password_hash: pendingUser.passwordHash,
-          email_verified: true,
-          created_at: pendingUser.createdAt || new Date().toISOString(),
-        })
-        .select('id, name, email, password_hash, email_verified, created_at')
-        .single();
+async function createSupabaseUser(
+  pendingUser
+) {
+  const {
+    data,
+    error,
+  } = await supabase
+    .from('users')
+    .insert({
+      name:
+        pendingUser.name ||
+        'NeuroAgent User',
 
-      if (!error && data) {
-        saveLocalUser(data);
-        return data;
-      }
-      if (error) {
-        console.warn(`⚠️ Supabase create user error (${error.message}). Using local store fallback.`);
-      }
-    } catch (err) {
-      console.warn(`⚠️ Supabase create user error (${err.message}). Using local store fallback.`);
-    }
+      email:
+        normalizeEmail(
+          pendingUser.email
+        ),
+
+      password_hash:
+        pendingUser.passwordHash,
+
+      email_verified: true,
+
+      created_at:
+        pendingUser.createdAt ||
+        new Date().toISOString(),
+    })
+    .select(
+      'id, name, email, password_hash, email_verified, created_at'
+    )
+    .single();
+
+  if (error) {
+    console.error(
+      'Supabase create user error:',
+      error.message
+    );
+
+    throw new Error(
+      error.message
+    );
   }
 
-  console.log(`💾 Stored user "${pendingUser.name}" (${normalizedEmail}) in local fallback store.`);
-  return saveLocalUser(pendingUser);
+  return data;
 }
 
-function createSession(res, email) {
+// ========================================================
+// SAVE EEG ANALYSIS TO SUPABASE
+// ========================================================
+
+async function saveEEGAnalysis({
+  userId,
+  filename,
+  subject,
+  recording,
+  status,
+  quality,
+}) {
+  const {
+    data,
+    error,
+  } = await supabase
+    .from('eeg_analyses')
+    .insert({
+      user_id:
+        userId || null,
+
+      filename:
+        filename || null,
+
+      subject:
+        subject || null,
+
+      recording:
+        recording || null,
+
+      status:
+        status || null,
+
+      quality:
+        quality || null,
+    })
+    .select()
+    .single();
+
+  if (error) {
+    console.error(
+      'Supabase eeg_analyses insert error:',
+      error.message
+    );
+
+    return null;
+  }
+
+  console.log(
+    'EEG analysis saved to Supabase:',
+    data.id
+  );
+
+  return data;
+}
+
+// ========================================================
+// SESSION HELPERS
+// ========================================================
+
+function createSession(
+  res,
+  email
+) {
   const token =
     generateSessionToken();
 
@@ -263,6 +483,8 @@ function createSession(res, email) {
     expiresAt:
       Date.now() + SESSION_EXPIRY_MS,
   });
+
+  persistSessions();
 
   res.setHeader(
     'Set-Cookie',
@@ -274,36 +496,64 @@ function createSession(res, email) {
   return token;
 }
 
-function getCookie(req, name) {
+function getCookie(
+  req,
+  name
+) {
   const cookieHeader =
     req.headers.cookie || '';
 
-  const cookies = cookieHeader
-    .split(';')
-    .map(part => part.trim())
-    .filter(Boolean);
+  const cookies =
+    cookieHeader
+      .split(';')
+      .map(
+        part => part.trim()
+      )
+      .filter(Boolean);
 
-  for (const cookie of cookies) {
-    const index = cookie.indexOf('=');
+  for (
+    const cookie of cookies
+  ) {
+    const index =
+      cookie.indexOf('=');
 
     if (index === -1) {
       continue;
     }
 
-    const key = cookie.slice(0, index);
-    const value = cookie.slice(index + 1);
+    const key =
+      cookie.slice(
+        0,
+        index
+      );
+
+    const value =
+      cookie.slice(
+        index + 1
+      );
 
     if (key === name) {
-      return decodeURIComponent(value);
+      return decodeURIComponent(
+        value
+      );
     }
   }
 
   return null;
 }
 
-async function getAuthenticatedUser(req) {
+// ========================================================
+// GET AUTHENTICATED USER
+// ========================================================
+
+async function getAuthenticatedUser(
+  req
+) {
   const token =
-    getCookie(req, 'session');
+    getCookie(
+      req,
+      'session'
+    );
 
   if (!token) {
     return null;
@@ -321,10 +571,10 @@ async function getAuthenticatedUser(req) {
     return null;
   }
 
-  const user =
-    await findUser(session.email);
+  const user = await findUser(session.email);
 
   return {
+    id: user?.id || null,
     email: session.email,
     name:
       user?.name ||
@@ -332,12 +582,19 @@ async function getAuthenticatedUser(req) {
   };
 }
 
-function clearSession(req, res) {
+function clearSession(
+  req,
+  res
+) {
   const token =
-    getCookie(req, 'session');
+    getCookie(
+      req,
+      'session'
+    );
 
   if (token) {
     sessions.delete(token);
+    persistSessions();
   }
 
   res.setHeader(
@@ -350,7 +607,11 @@ function clearSession(req, res) {
 // OTP EMAIL
 // ========================================================
 
-function sendOTP(email, code, purpose) {
+function sendOTP(
+  email,
+  code,
+  purpose
+) {
   const subject =
     purpose === 'signup'
       ? 'NeuroAgent - Verify Your Account'
@@ -384,9 +645,13 @@ NeuroAgent Team
 `;
 
   return transporter.sendMail({
-    from: `"NeuroAgent" <${process.env.SMTP_USER}>`,
+    from:
+      `"NeuroAgent" <${process.env.SMTP_USER}>`,
+
     to: email,
+
     subject,
+
     text: message,
   });
 }
@@ -400,23 +665,32 @@ async function createAndSendOTP(
     normalizeEmail(email);
 
   const existing =
-    otpStore.get(normalizedEmail);
+    otpStore.get(
+      normalizedEmail
+    );
 
   if (
     existing &&
-    Date.now() - existing.createdAt <
-      OTP_RESEND_MS
+    Date.now() -
+    existing.createdAt <
+    OTP_RESEND_MS
   ) {
-    const remaining = Math.ceil(
-      (
-        OTP_RESEND_MS -
-        (Date.now() - existing.createdAt)
-      ) / 1000
-    );
+    const remaining =
+      Math.ceil(
+        (
+          OTP_RESEND_MS -
+          (
+            Date.now() -
+            existing.createdAt
+          )
+        ) / 1000
+      );
 
     return {
       success: false,
-      error: `Please wait ${remaining} seconds before requesting another OTP.`,
+
+      error:
+        `Please wait ${remaining} seconds before requesting another OTP.`,
     };
   }
 
@@ -428,9 +702,11 @@ async function createAndSendOTP(
     {
       code,
       purpose,
-      createdAt: Date.now(),
+      createdAt:
+        Date.now(),
       expiresAt:
-        Date.now() + OTP_EXPIRY_MS,
+        Date.now() +
+        OTP_EXPIRY_MS,
       attempts: 0,
       pendingUser,
     }
@@ -439,13 +715,26 @@ async function createAndSendOTP(
   try {
     const isPlaceholder =
       !process.env.SMTP_PASS ||
-      process.env.SMTP_PASS.includes('your_16_character');
+      process.env.SMTP_PASS.includes(
+        'your_16_character'
+      );
 
     if (isPlaceholder) {
-      console.log(`\n==================================================`);
-      console.log(`🔑 [DEV MODE OTP] Email: ${normalizedEmail}`);
-      console.log(`🔑 OTP Code: ${code} (Purpose: ${purpose})`);
-      console.log(`==================================================\n`);
+      console.log(
+        '\n=================================================='
+      );
+
+      console.log(
+        `🔑 [DEV MODE OTP] Email: ${normalizedEmail}`
+      );
+
+      console.log(
+        `🔑 OTP Code: ${code} (Purpose: ${purpose})`
+      );
+
+      console.log(
+        '==================================================\n'
+      );
 
       return {
         success: true,
@@ -467,11 +756,25 @@ async function createAndSendOTP(
       error.message
     );
 
-    console.log(`\n==================================================`);
-    console.log(`⚠️ SMTP Error (${error.message}). Using DEV FALLBACK:`);
-    console.log(`🔑 [DEV MODE OTP] Email: ${normalizedEmail}`);
-    console.log(`🔑 OTP Code: ${code} (Purpose: ${purpose})`);
-    console.log(`==================================================\n`);
+    console.log(
+      '\n=================================================='
+    );
+
+    console.log(
+      `⚠️ SMTP Error (${error.message}). Using DEV FALLBACK:`
+    );
+
+    console.log(
+      `🔑 [DEV MODE OTP] Email: ${normalizedEmail}`
+    );
+
+    console.log(
+      `🔑 OTP Code: ${code} (Purpose: ${purpose})`
+    );
+
+    console.log(
+      '==================================================\n'
+    );
 
     return {
       success: true,
@@ -486,20 +789,28 @@ async function createAndSendOTP(
 const MIME = {
   '.html':
     'text/html; charset=utf-8',
+
   '.css':
     'text/css; charset=utf-8',
+
   '.js':
     'application/javascript; charset=utf-8',
+
   '.json':
     'application/json',
+
   '.png':
     'image/png',
+
   '.jpg':
     'image/jpeg',
+
   '.svg':
     'image/svg+xml',
+
   '.ico':
     'image/x-icon',
+
   '.woff2':
     'font/woff2',
 };
@@ -509,17 +820,23 @@ const MIME = {
 // ========================================================
 
 function parseCSV(text) {
-  const lines = text
-    .replace(/\r\n/g, '\n')
-    .trim()
-    .split('\n');
+  const lines =
+    text
+      .replace(
+        /\r\n/g,
+        '\n'
+      )
+      .trim()
+      .split('\n');
 
   if (lines.length < 2) {
     return [];
   }
 
   const headers =
-    splitCSVLine(lines[0]);
+    splitCSVLine(
+      lines[0]
+    );
 
   return lines
     .slice(1)
@@ -532,7 +849,8 @@ function parseCSV(text) {
       headers.forEach(
         (h, i) => {
           obj[h] =
-            vals[i] !== undefined
+            vals[i] !==
+              undefined
               ? vals[i]
               : '';
         }
@@ -542,10 +860,13 @@ function parseCSV(text) {
     });
 }
 
-function splitCSVLine(line) {
+function splitCSVLine(
+  line
+) {
   const result = [];
 
   let cur = '';
+
   let inQ = false;
 
   for (
@@ -553,7 +874,8 @@ function splitCSVLine(line) {
     i < line.length;
     i++
   ) {
-    const ch = line[i];
+    const ch =
+      line[i];
 
     if (ch === '"') {
       inQ = !inQ;
@@ -561,14 +883,19 @@ function splitCSVLine(line) {
       ch === ',' &&
       !inQ
     ) {
-      result.push(cur.trim());
+      result.push(
+        cur.trim()
+      );
+
       cur = '';
     } else {
       cur += ch;
     }
   }
 
-  result.push(cur.trim());
+  result.push(
+    cur.trim()
+  );
 
   return result;
 }
@@ -581,16 +908,22 @@ function resolveCSVPath(
   const baseMap = {
     '/api/neuroagent':
       'neuroagent.csv',
+
     '/api/iclabel':
       'iclabel.csv',
+
     '/api/fusion':
       'fusion.csv',
+
     '/api/psd':
       'psd.csv',
+
     '/api/alice':
       'alice.csv',
+
     '/api/quality':
       'quality_report.csv',
+
     '/api/features':
       'features.csv',
   };
@@ -615,7 +948,9 @@ function resolveCSVPath(
       filename
     );
 
-  if (fs.existsSync(subPath)) {
+  if (
+    fs.existsSync(subPath)
+  ) {
     return subPath;
   }
 
@@ -625,14 +960,19 @@ function resolveCSVPath(
       filename
     );
 
-  if (fs.existsSync(flatPath)) {
+  if (
+    fs.existsSync(flatPath)
+  ) {
     return flatPath;
   }
 
   return subPath;
 }
 
-function readCSVasJSON(fp, cb) {
+function readCSVasJSON(
+  fp,
+  cb
+) {
   fs.readFile(
     fp,
     'utf8',
@@ -641,7 +981,10 @@ function readCSVasJSON(fp, cb) {
         return cb(
           {
             error:
-              `File not found: ${path.basename(fp)}`,
+              `File not found: ${path.basename(
+                fp
+              )}`,
+
             path: fp,
           },
           null
@@ -656,7 +999,8 @@ function readCSVasJSON(fp, cb) {
       } catch (e) {
         cb(
           {
-            error: e.message,
+            error:
+              e.message,
           },
           null
         );
@@ -707,7 +1051,7 @@ const CSV_ROUTES = {
 
 const server =
   http.createServer(
-    (req, res) => {
+    async (req, res) => {
 
       // ----------------------------------------------------
       // CORS
@@ -738,11 +1082,12 @@ const server =
 
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, X-Filename'
+        'Content-Type, X-Filename, Authorization'
       );
 
       if (
-        req.method === 'OPTIONS'
+        req.method ===
+        'OPTIONS'
       ) {
         res.writeHead(204);
         res.end();
@@ -757,6 +1102,47 @@ const server =
 
       const pathname =
         url.pathname;
+      // ====================================================
+      // AUTH: CREATE TEMPORARY EEG ANALYSIS TOKEN
+      // ====================================================
+
+      if (
+        req.method === 'POST' &&
+        pathname === '/api/analysis-token'
+      ) {
+        try {
+          const user = await getAuthenticatedUser(req);
+
+          if (!user || !user.id) {
+            sendJSON(res, 401, {
+              error: 'Please sign in before starting analysis.'
+            });
+            return;
+          }
+
+          const token = generateSessionToken();
+
+          analysisTokens.set(token, {
+            userId: user.id,
+            userEmail: user.email,
+            expiresAt: Date.now() + 5 * 60 * 1000
+          });
+
+          sendJSON(res, 200, {
+            token,
+            expiresIn: 300
+          });
+        } catch (error) {
+          console.error('Analysis token error:', error.message);
+
+          sendJSON(res, 500, {
+            error: 'Unable to create analysis token.'
+          });
+        }
+
+        return;
+      }
+
 
       // ====================================================
       // AUTH: SIGN UP
@@ -765,7 +1151,7 @@ const server =
       if (
         req.method === 'POST' &&
         pathname ===
-          '/api/auth/signup'
+        '/api/auth/signup'
       ) {
         const chunks = [];
 
@@ -778,7 +1164,6 @@ const server =
         req.on(
           'end',
           async () => {
-
             let body = {};
 
             try {
@@ -797,6 +1182,7 @@ const server =
                     'Invalid request body.',
                 }
               );
+
               return;
             }
 
@@ -818,7 +1204,7 @@ const server =
             const confirmPassword =
               String(
                 body.confirmPassword ||
-                  ''
+                ''
               );
 
             if (
@@ -832,6 +1218,7 @@ const server =
                     'Please enter your name.',
                 }
               );
+
               return;
             }
 
@@ -846,6 +1233,7 @@ const server =
                     'Name must be 50 characters or less.',
                 }
               );
+
               return;
             }
 
@@ -860,6 +1248,7 @@ const server =
                     'Please enter a valid email address.',
                 }
               );
+
               return;
             }
 
@@ -874,6 +1263,7 @@ const server =
                     'Password must contain at least 8 characters.',
                 }
               );
+
               return;
             }
 
@@ -889,11 +1279,14 @@ const server =
                     'Passwords do not match.',
                 }
               );
+
               return;
             }
 
             const existingUser =
-              await findUser(email);
+              await findUser(
+                email
+              );
 
             if (existingUser) {
               sendJSON(
@@ -904,16 +1297,19 @@ const server =
                     'An account with this email already exists.',
                 }
               );
+
               return;
             }
 
             const pendingUser = {
               name,
               email,
+
               passwordHash:
                 hashPassword(
                   password
                 ),
+
               createdAt:
                 new Date().toISOString(),
             };
@@ -936,6 +1332,7 @@ const server =
                     result.error,
                 }
               );
+
               return;
             }
 
@@ -944,9 +1341,12 @@ const server =
               200,
               {
                 success: true,
+
                 message:
                   'OTP sent successfully.',
+
                 email,
+
                 purpose:
                   'signup',
               }
@@ -964,7 +1364,7 @@ const server =
       if (
         req.method === 'POST' &&
         pathname ===
-          '/api/auth/login'
+        '/api/auth/login'
       ) {
         const chunks = [];
 
@@ -977,7 +1377,6 @@ const server =
         req.on(
           'end',
           async () => {
-
             let body = {};
 
             try {
@@ -996,6 +1395,7 @@ const server =
                     'Invalid request body.',
                 }
               );
+
               return;
             }
 
@@ -1010,7 +1410,9 @@ const server =
               );
 
             const user =
-              await findUser(email);
+              await findUser(
+                email
+              );
 
             if (
               !user ||
@@ -1027,6 +1429,7 @@ const server =
                     'Invalid email or password.',
                 }
               );
+
               return;
             }
 
@@ -1047,6 +1450,7 @@ const server =
                     result.error,
                 }
               );
+
               return;
             }
 
@@ -1055,9 +1459,12 @@ const server =
               200,
               {
                 success: true,
+
                 message:
                   'OTP sent successfully.',
+
                 email,
+
                 purpose:
                   'signin',
               }
@@ -1075,7 +1482,7 @@ const server =
       if (
         req.method === 'POST' &&
         pathname ===
-          '/api/auth/verify-otp'
+        '/api/auth/verify-otp'
       ) {
         const chunks = [];
 
@@ -1088,7 +1495,6 @@ const server =
         req.on(
           'end',
           async () => {
-
             let body = {};
 
             try {
@@ -1107,6 +1513,7 @@ const server =
                     'Invalid request body.',
                 }
               );
+
               return;
             }
 
@@ -1132,6 +1539,7 @@ const server =
                     'No active OTP found. Please request a new OTP.',
                 }
               );
+
               return;
             }
 
@@ -1139,7 +1547,9 @@ const server =
               Date.now() >
               record.expiresAt
             ) {
-              otpStore.delete(email);
+              otpStore.delete(
+                email
+              );
 
               sendJSON(
                 res,
@@ -1149,6 +1559,7 @@ const server =
                     'OTP has expired. Please request a new OTP.',
                 }
               );
+
               return;
             }
 
@@ -1156,7 +1567,9 @@ const server =
               record.attempts >=
               MAX_OTP_ATTEMPTS
             ) {
-              otpStore.delete(email);
+              otpStore.delete(
+                email
+              );
 
               sendJSON(
                 res,
@@ -1166,11 +1579,13 @@ const server =
                     'Too many incorrect attempts. Please request a new OTP.',
                 }
               );
+
               return;
             }
 
             if (
-              otp !== record.code
+              otp !==
+              record.code
             ) {
               record.attempts++;
 
@@ -1179,17 +1594,22 @@ const server =
                 400,
                 {
                   error:
-                    `Incorrect OTP. ${
-                      MAX_OTP_ATTEMPTS -
-                      record.attempts
+                    `Incorrect OTP. ${MAX_OTP_ATTEMPTS -
+                    record.attempts
                     } attempts remaining.`,
                 }
               );
+
               return;
             }
 
-            // OTP correct
-            otpStore.delete(email);
+            // ==================================================
+            // OTP CORRECT
+            // ==================================================
+
+            otpStore.delete(
+              email
+            );
 
             // ------------------------------------------------
             // SIGNUP
@@ -1200,9 +1620,13 @@ const server =
               'signup'
             ) {
               const existingUser =
-                await findUser(email);
+                await findUser(
+                  email
+                );
 
-              if (existingUser) {
+              if (
+                existingUser
+              ) {
                 sendJSON(
                   res,
                   409,
@@ -1211,16 +1635,18 @@ const server =
                       'Account already exists.',
                   }
                 );
+
                 return;
               }
 
-              if (record.pendingUser) {
+              if (
+                record.pendingUser
+              ) {
                 try {
                   await createSupabaseUser(
                     record.pendingUser
                   );
                 } catch (error) {
-                  console.error('Account creation error:', error);
                   sendJSON(
                     res,
                     500,
@@ -1229,6 +1655,7 @@ const server =
                         'Unable to create your account. Please try again.',
                     }
                   );
+
                   return;
                 }
               }
@@ -1244,18 +1671,23 @@ const server =
             );
 
             const authenticatedUser =
-              await findUser(email);
+              await findUser(
+                email
+              );
 
             sendJSON(
               res,
               200,
               {
                 success: true,
+
                 message:
                   'OTP verified successfully.',
-                authenticated:
-                  true,
+
+                authenticated: true,
+
                 email,
+
                 name:
                   authenticatedUser?.name ||
                   'NeuroAgent User',
@@ -1274,7 +1706,7 @@ const server =
       if (
         req.method === 'POST' &&
         pathname ===
-          '/api/auth/resend-otp'
+        '/api/auth/resend-otp'
       ) {
         const chunks = [];
 
@@ -1287,7 +1719,6 @@ const server =
         req.on(
           'end',
           async () => {
-
             let body = {};
 
             try {
@@ -1306,6 +1737,7 @@ const server =
                     'Invalid request body.',
                 }
               );
+
               return;
             }
 
@@ -1315,7 +1747,9 @@ const server =
               );
 
             const previous =
-              otpStore.get(email);
+              otpStore.get(
+                email
+              );
 
             let purpose =
               body.purpose ||
@@ -1334,7 +1768,7 @@ const server =
 
             if (
               purpose ===
-                'signup' &&
+              'signup' &&
               previous
             ) {
               pendingUser =
@@ -1343,8 +1777,10 @@ const server =
 
             if (
               purpose ===
-                'signin' &&
-              !(await findUser(email))
+              'signin' &&
+              !(await findUser(
+                email
+              ))
             ) {
               sendJSON(
                 res,
@@ -1354,6 +1790,7 @@ const server =
                     'Account not found.',
                 }
               );
+
               return;
             }
 
@@ -1375,6 +1812,7 @@ const server =
                     result.error,
                 }
               );
+
               return;
             }
 
@@ -1383,6 +1821,7 @@ const server =
               200,
               {
                 success: true,
+
                 message:
                   'A new OTP has been sent.',
               }
@@ -1400,18 +1839,22 @@ const server =
       if (
         req.method === 'GET' &&
         pathname ===
-          '/api/auth/status'
+        '/api/auth/status'
       ) {
-        getAuthenticatedUser(req)
+        getAuthenticatedUser(
+          req
+        )
           .then(user => {
             if (!user) {
               sendJSON(
                 res,
                 200,
                 {
-                  authenticated: false,
+                  authenticated:
+                    false,
                 }
               );
+
               return;
             }
 
@@ -1419,20 +1862,35 @@ const server =
               res,
               200,
               {
-                authenticated: true,
-                email: user.email,
-                name: user.name,
+                authenticated:
+                  true,
+
+                id:
+                  user.id,
+
+                email:
+                  user.email,
+
+                name:
+                  user.name,
               }
             );
           })
           .catch(error => {
-            console.error('Auth status error:', error.message);
+            console.error(
+              'Auth status error:',
+              error.message
+            );
+
             sendJSON(
               res,
               500,
               {
-                authenticated: false,
-                error: 'Unable to check authentication status.',
+                authenticated:
+                  false,
+
+                error:
+                  'Unable to check authentication status.',
               }
             );
           });
@@ -1447,7 +1905,7 @@ const server =
       if (
         req.method === 'POST' &&
         pathname ===
-          '/api/auth/logout'
+        '/api/auth/logout'
       ) {
         clearSession(
           req,
@@ -1557,19 +2015,17 @@ const server =
         ) {
           fs.readdirSync(
             PROCESSED_DIR
-          ).forEach(
-            item => {
-              if (
-                /^S\d{3}$/i.test(
-                  item
-                )
-              ) {
-                subjects.add(
-                  item.toUpperCase()
-                );
-              }
+          ).forEach(item => {
+            if (
+              /^S\d{3}$/i.test(
+                item
+              )
+            ) {
+              subjects.add(
+                item.toUpperCase()
+              );
             }
-          );
+          });
         }
 
         subjects.add('S002');
@@ -1606,24 +2062,24 @@ const server =
           );
 
         if (
-          fs.existsSync(subjDir)
+          fs.existsSync(
+            subjDir
+          )
         ) {
           fs.readdirSync(
             subjDir
-          ).forEach(
-            f => {
-              const m =
-                f.match(
-                  /R\d{2}/i
-                );
+          ).forEach(f => {
+            const m =
+              f.match(
+                /R\d{2}/i
+              );
 
-              if (m) {
-                recs.add(
-                  m[0].toUpperCase()
-                );
-              }
+            if (m) {
+              recs.add(
+                m[0].toUpperCase()
+              );
             }
-          );
+          });
         }
 
         if (
@@ -1637,6 +2093,7 @@ const server =
           200,
           {
             subject,
+
             recordings:
               Array.from(
                 recs
@@ -1707,7 +2164,7 @@ const server =
       if (
         req.method === 'POST' &&
         pathname ===
-          '/api/upload'
+        '/api/upload'
       ) {
         const uploadDir =
           path.join(
@@ -1731,12 +2188,12 @@ const server =
 
         const rawFilename =
           req.headers[
-            'x-filename'
+          'x-filename'
           ] || '';
 
         const contentType =
           req.headers[
-            'content-type'
+          'content-type'
           ] || '';
 
         if (rawFilename) {
@@ -1782,17 +2239,26 @@ const server =
                   m[2].toUpperCase();
               }
 
+              let fileSizeMb = '2.45 MB';
+              try {
+                const st = fs.statSync(targetPath);
+                fileSizeMb = (st.size / (1024 * 1024)).toFixed(2) + ' MB';
+              } catch (e) { }
+
               sendJSON(
                 res,
                 200,
                 {
-                  success:
-                    true,
+                  success: true,
+
                   filename,
+
                   filePath:
                     targetPath,
+
                   subject:
                     subj,
+
                   recording:
                     rec,
                 }
@@ -1890,7 +2356,7 @@ const server =
                 headerEnd !== -1 &&
                 footerStart !== -1 &&
                 footerStart >
-                  headerEnd + 4
+                headerEnd + 4
               ) {
                 fileData =
                   buffer.slice(
@@ -1930,17 +2396,26 @@ const server =
                 m[2].toUpperCase();
             }
 
+            let fileSizeMb = '2.45 MB';
+            try {
+              const st = fs.statSync(targetPath);
+              fileSizeMb = (st.size / (1024 * 1024)).toFixed(2) + ' MB';
+            } catch (e) { }
+
             sendJSON(
               res,
               200,
               {
-                success:
-                  true,
+                success: true,
+
                 filename,
+
                 filePath:
                   targetPath,
+
                 subject:
                   subj,
+
                 recording:
                   rec,
               }
@@ -1958,7 +2433,7 @@ const server =
       if (
         req.method === 'POST' &&
         pathname ===
-          '/api/run-analysis'
+        '/api/run-analysis'
       ) {
         const chunks = [];
 
@@ -1970,21 +2445,43 @@ const server =
 
         req.on(
           'end',
-          () => {
+          async () => {
+            // ------------------------------------------------
+            // Parse request body
             let body = {};
 
             try {
-              body =
-                JSON.parse(
-                  Buffer
-                    .concat(chunks)
-                    .toString(
-                      'utf8'
-                    )
-                );
+              body = JSON.parse(
+                Buffer.concat(chunks).toString('utf8')
+              );
             } catch (e) {
               body = {};
             }
+
+            // Validate and consume the temporary analysis token
+            const authHeader = req.headers.authorization || '';
+            const analysisToken = authHeader.startsWith('Bearer ')
+              ? authHeader.slice(7).trim()
+              : '';
+
+            const tokenRecord = analysisTokens.get(analysisToken);
+
+            if (analysisToken) {
+              analysisTokens.delete(analysisToken);
+            }
+
+            if (
+              !tokenRecord ||
+              tokenRecord.expiresAt <= Date.now() ||
+              !tokenRecord.userId
+            ) {
+              sendJSON(res, 401, {
+                error: 'Analysis token is missing, expired, or invalid.'
+              });
+              return;
+            }
+
+            const userId = tokenRecord.userId;
 
             const filename =
               body.filename ||
@@ -2012,6 +2509,10 @@ const server =
               rec =
                 m[2].toUpperCase();
             }
+
+            // ------------------------------------------------
+            // Find EDF
+            // ------------------------------------------------
 
             let edfPath =
               path.join(
@@ -2051,6 +2552,10 @@ const server =
                 );
             }
 
+            // ------------------------------------------------
+            // Python pipeline
+            // ------------------------------------------------
+
             const pyRunner =
               path.join(
                 PROJECT_ROOT,
@@ -2061,8 +2566,10 @@ const server =
 
             const pyArgs = [
               pyRunner,
+
               '--subject',
               subj,
+
               '--recording',
               rec,
             ];
@@ -2110,6 +2617,9 @@ const server =
             py.on(
               'close',
               code => {
+                // ------------------------------------------------
+                // Get session information
+                // ------------------------------------------------
 
                 const helperPath =
                   path.join(
@@ -2122,10 +2632,13 @@ const server =
                     'python',
                     [
                       helperPath,
+
                       '--subject',
                       subj,
+
                       '--recording',
                       rec,
+
                       '--file',
                       'session',
                     ]
@@ -2142,61 +2655,243 @@ const server =
 
                 sessPy.on(
                   'close',
-                  () => {
-
-                    let sessionData =
-                      null;
+                  async () => {
+                    let sessionData = null;
 
                     try {
-                      sessionData =
-                        JSON.parse(
-                          sOut
-                        );
-                    } catch (e) {}
+                      sessionData = JSON.parse(sOut);
+                    } catch (e) {
+                      // Ignore invalid helper output.
+                    }
 
-                    if (
-                      !sessionData
-                    ) {
+                    if (!sessionData) {
                       sessionData = {
-                        session_id:
-                          `${subj}${rec}`,
-                        subject:
-                          subj,
-                        recording:
-                          filename,
-                        channels:
-                          64,
-                        sampling_rate:
-                          160,
-                        duration:
-                          60.99,
-                        ica_components:
-                          63,
+                        session_id: `${subj}${rec}`,
+                        subject: subj,
+                        recording: filename,
+                        channels: 64,
+                        sampling_rate: 160,
+                        duration: 60.99,
+                        ica_components: 63,
                       };
                     }
 
-                    sendJSON(
-                      res,
-                      200,
-                      {
-                        success:
-                          code === 0,
-                        subject:
-                          subj,
-                        recording:
-                          rec,
-                        filename,
-                        session:
-                          sessionData,
-                        pipeline_output:
-                          out
-                            .trim()
-                            .split(
-                              '\n'
-                            )
-                            .pop(),
+                    // ------------------------------------------------
+                    // Determine the actual Python pipeline result
+                    // ------------------------------------------------
+                    let pipelineResult = null;
+                    const outputLines = out.trim().split(/\r?\n/).filter(Boolean);
+                    const pipelineOutput = outputLines.length
+                      ? outputLines[outputLines.length - 1]
+                      : '';
+
+                    try {
+                      pipelineResult = JSON.parse(pipelineOutput);
+                    } catch (e) {
+                      console.error('Could not parse Python pipeline output:', pipelineOutput);
+                    }
+
+                    const pipelineSucceeded =
+                      code === 0 &&
+                      (
+                        pipelineResult?.status === 'SUCCESS' ||
+                        pipelineResult?.status === 'SKIPPED'
+                      );
+
+                    const pipelineStatus = pipelineSucceeded ? 'SUCCESS' : 'FAILED';
+
+                    const pipelineError =
+                      pipelineResult?.error ||
+                      (code !== 0 ? `Python process exited with code ${code}` : null) ||
+                      (!pipelineResult ? 'Python pipeline did not return valid JSON.' : null);
+
+                    const failedStage = pipelineResult?.failed_stage || null;
+
+                    const quality =
+                      pipelineResult?.quality ||
+                      pipelineResult?.quality_status ||
+                      sessionData?.quality ||
+                      sessionData?.quality_status ||
+                      null;
+
+                    // ------------------------------------------------
+                    // Read actual clinical metrics
+                    // ------------------------------------------------
+                    let realQualityScore = null;
+                    let realQualityStatus = quality || null;
+                    let realNoiseReduction = null;
+                    let realCleanRms = null;
+                    let realRawRms = null;
+                    let realArtifactsDetected = null;
+                    let realFlaggedComponents = [];
+
+                    const reportCandidates = [
+                      path.join(DATA_DIR, 'processed', subj, `${subj}${rec}_quality_report.csv`),
+                      path.join(DATA_DIR, 'processed', `${subj}${rec}_quality_report.csv`),
+                    ];
+
+                    for (const p of reportCandidates) {
+                      if (!fs.existsSync(p)) continue;
+
+                      try {
+                        const csvContent = fs.readFileSync(p, 'utf8');
+                        const rows = parseCSV(csvContent);
+                        const metrics = {};
+
+                        rows.forEach(r => {
+                          if (r.metric) {
+                            metrics[r.metric.trim()] = r.value
+                              ? r.value.trim()
+                              : '';
+                          }
+                        });
+
+                        if (metrics.overall_quality) {
+                          realQualityStatus = metrics.overall_quality;
+                        }
+
+                        if (metrics.components_removed !== undefined && metrics.components_removed !== '') {
+                          const value = Number(metrics.components_removed);
+                          if (Number.isFinite(value)) {
+                            realArtifactsDetected = value;
+                          }
+                        }
+
+                        if (metrics.delta_change_percent !== undefined && metrics.delta_change_percent !== '') {
+                          const value = Number(metrics.delta_change_percent);
+                          if (Number.isFinite(value)) {
+                            realNoiseReduction = Math.abs(
+                              Math.round(value * 10) / 10
+                            );
+                          }
+                        }
+
+                        if (metrics.clean_rms !== undefined && metrics.clean_rms !== '') {
+                          const value = Number(metrics.clean_rms);
+                          if (Number.isFinite(value)) {
+                            realCleanRms = Math.round(value * 1e6 * 10) / 10;
+                          }
+                        }
+
+                        if (metrics.original_rms !== undefined && metrics.original_rms !== '') {
+                          const value = Number(metrics.original_rms);
+                          if (Number.isFinite(value)) {
+                            realRawRms = Math.round(value * 1e6 * 10) / 10;
+                          }
+                        }
+
+                        if (metrics.quality_score !== undefined && metrics.quality_score !== '') {
+                          const value = Number(metrics.quality_score);
+                          if (Number.isFinite(value)) {
+                            realQualityScore = value;
+                          }
+                        }
+                      } catch (e) {
+                        console.error('Could not read quality report:', e.message);
                       }
-                    );
+
+                      break;
+                    }
+
+                    const fusionCandidates = [
+                      path.join(DATA_DIR, 'processed', subj, `${subj}${rec}_fusion.csv`),
+                      path.join(DATA_DIR, 'processed', `${subj}${rec}_fusion.csv`),
+                    ];
+
+                    for (const p of fusionCandidates) {
+                      if (!fs.existsSync(p)) continue;
+
+                      try {
+                        const csvContent = fs.readFileSync(p, 'utf8');
+                        const rows = parseCSV(csvContent);
+
+                        rows.forEach(r => {
+                          if (
+                            r.decision === 'REMOVE' ||
+                            r.decision === 'REVIEW'
+                          ) {
+                            const comp = r.component || '';
+                            const label = r.iclabel_label || 'Artifact';
+                            const capLabel =
+                              label.charAt(0).toUpperCase() + label.slice(1);
+
+                            if (comp) {
+                              realFlaggedComponents.push(`${comp} (${capLabel})`);
+                            }
+                          }
+                        });
+                      } catch (e) {
+                        console.error('Could not read fusion report:', e.message);
+                      }
+
+                      break;
+                    }
+
+                    let fileSizeMb = null;
+
+                    try {
+                      const fPath = path.join(DATA_DIR, 'raw', 'uploads', filename);
+
+                      if (fs.existsSync(fPath)) {
+                        const st = fs.statSync(fPath);
+                        fileSizeMb = (st.size / (1024 * 1024)).toFixed(2) + ' MB';
+                      }
+                    } catch (e) {
+                      console.error('Could not read uploaded file size:', e.message);
+                    }
+
+                    const userEmail = tokenRecord.userEmail || '';
+
+                    const savedAnalysis = await saveEEGAnalysis({
+                      userId,
+                      filename,
+                      subject: subj,
+                      recording: rec,
+                      status: pipelineStatus,
+                      quality: realQualityStatus,
+                    });
+
+                    const historyRecord = {
+                      id: `hist_${subj}${rec}_${Date.now()}`,
+                      userEmail,
+                      filename,
+                      filesize: fileSizeMb,
+                      subject: subj,
+                      recording: rec,
+                      uploadedAt: new Date().toISOString(),
+                      analyzedAt: new Date().toISOString(),
+                      status: pipelineSucceeded ? 'Cleaned' : 'Failed',
+                      channels: sessionData?.channels ?? null,
+                      samplingRate: sessionData?.sampling_rate ?? null,
+                      duration: sessionData?.duration ?? null,
+                      artifactsDetected: realArtifactsDetected,
+                      noiseReduction: realNoiseReduction,
+                      qualityScore: realQualityScore,
+                      qualityStatus: realQualityStatus,
+                      cleanRms: realCleanRms,
+                      rawRms: realRawRms,
+                      flaggedComponents: realFlaggedComponents.slice(0, 4),
+                      summary: pipelineSucceeded
+                        ? `EEG pipeline completed successfully for ${subj} ${rec}.`
+                        : `EEG pipeline failed for ${subj} ${rec}${failedStage ? ` at ${failedStage}` : ''}. ${pipelineError || ''}`,
+                    };
+
+                    addToHistory(historyRecord, userEmail);
+
+                    sendJSON(res, 200, {
+                      success: pipelineSucceeded,
+                      subject: subj,
+                      recording: rec,
+                      filename,
+                      session: sessionData,
+                      historyRecord,
+                      pipeline_status: pipelineStatus,
+                      failed_stage: failedStage,
+                      error: pipelineError,
+                      pipeline_output: pipelineOutput,
+                      pipeline_stderr: err,
+                      analysis_id: savedAnalysis?.id || null,
+                    });
                   }
                 );
               }
@@ -2287,10 +2982,13 @@ const server =
             'python',
             [
               helperPath,
+
               '--subject',
               subject,
+
               '--recording',
               recording,
+
               '--file',
               'session',
             ]
@@ -2308,7 +3006,6 @@ const server =
         py.on(
           'close',
           code => {
-
             if (code === 0) {
               try {
                 const parsed =
@@ -2326,7 +3023,9 @@ const server =
                 );
 
                 return;
-              } catch (e) {}
+              } catch (e) {
+                // Fall through to fallback response.
+              }
             }
 
             sendJSON(
@@ -2335,17 +3034,24 @@ const server =
               {
                 session_id:
                   prefix,
+
                 subject,
+
                 recording:
                   `${prefix}.edf`,
+
                 channels:
                   64,
+
                 sampling_rate:
                   160,
+
                 duration:
                   60.99,
+
                 ica_components:
                   63,
+
                 files,
               }
             );
@@ -2539,12 +3245,16 @@ const server =
             'python',
             [
               helperPath,
+
               '--subject',
               subject,
+
               '--recording',
               recording,
+
               '--file',
               'topomap',
+
               '--component',
               comp,
             ]
@@ -2577,6 +3287,7 @@ const server =
                 {
                   error:
                     'Topomap helper failed',
+
                   details:
                     err,
                 }
@@ -2586,7 +3297,9 @@ const server =
                 sendJSON(
                   res,
                   200,
-                  JSON.parse(out)
+                  JSON.parse(
+                    out
+                  )
                 );
               } catch (e) {
                 sendJSON(
@@ -2595,6 +3308,7 @@ const server =
                   {
                     error:
                       'Invalid JSON from topomap helper',
+
                     raw:
                       out.slice(
                         0,
@@ -2634,19 +3348,28 @@ const server =
             'samples'
           ) || '600';
 
+        const compareSubject =
+          (url.searchParams.get('subject') || subject || 'S002').toUpperCase();
+
+        const compareRecording =
+          (url.searchParams.get('recording') || recording || 'R01').toUpperCase();
+
         const py =
           spawn(
             'python',
             [
               helperPath,
+
               '--subject',
-              subject,
+              compareSubject,
               '--recording',
-              recording,
+              compareRecording,
               '--file',
               'compare',
+
               '--channel',
               channel,
+
               '--samples',
               samples,
             ]
@@ -2679,6 +3402,7 @@ const server =
                 {
                   error:
                     'Channel compare helper failed',
+
                   details:
                     err,
                 }
@@ -2688,7 +3412,9 @@ const server =
                 sendJSON(
                   res,
                   200,
-                  JSON.parse(out)
+                  JSON.parse(
+                    out
+                  )
                 );
               } catch (e) {
                 sendJSON(
@@ -2697,6 +3423,7 @@ const server =
                   {
                     error:
                       'Invalid JSON from compare helper',
+
                     raw:
                       out.slice(
                         0,
@@ -2731,10 +3458,13 @@ const server =
             'python',
             [
               helperPath,
+
               '--subject',
               subject,
+
               '--recording',
               recording,
+
               '--file',
               'channels',
             ]
@@ -2767,6 +3497,7 @@ const server =
                 {
                   error:
                     'Channels helper failed',
+
                   details:
                     err,
                 }
@@ -2776,7 +3507,9 @@ const server =
                 sendJSON(
                   res,
                   200,
-                  JSON.parse(out)
+                  JSON.parse(
+                    out
+                  )
                 );
               } catch (e) {
                 sendJSON(
@@ -2785,6 +3518,7 @@ const server =
                   {
                     error:
                       'Invalid JSON from channels helper',
+
                     raw:
                       out.slice(
                         0,
@@ -2796,61 +3530,6 @@ const server =
             }
           }
         );
-
-        return;
-      }
-
-      // ====================================================
-      // /api/multichannel
-      // Returns multichannel EEG samples for 'preprocessed' or
-      // 'reconstructed' FIF files using api_helper.py.
-      // Query params:
-      //   file=preprocessed|reconstructed
-      //   samples=<int>   (default 600)
-      //   channels=<comma-separated channel indices> (default all → 0…63)
-      // ====================================================
-
-      if (pathname === '/api/multichannel') {
-        const helperPath = path.join(PROJECT_ROOT, 'api_helper.py');
-
-        if (!fs.existsSync(helperPath)) {
-          sendJSON(res, 503, { error: 'api_helper.py not found', available: false });
-          return;
-        }
-
-        const fileType = url.searchParams.get('file') || 'preprocessed';
-        const samples  = url.searchParams.get('samples') || '600';
-        // Pass the channel list straight through; api_helper defaults to 0..63 when
-        // the index list exceeds the actual channel count so this is safe.
-        const channels = url.searchParams.get('channels') ||
-          Array.from({ length: 64 }, (_, i) => i).join(',');
-
-        const py = spawn('python', [
-          helperPath,
-          '--subject',   subject,
-          '--recording', recording,
-          '--file',      fileType,
-          '--samples',   samples,
-          '--channels',  channels,
-        ]);
-
-        let out = '';
-        let err = '';
-
-        py.stdout.on('data', d => { out += d; });
-        py.stderr.on('data', d => { err += d; });
-
-        py.on('close', code => {
-          if (code !== 0) {
-            sendJSON(res, 500, { error: 'Multichannel helper failed', details: err, available: false });
-          } else {
-            try {
-              sendJSON(res, 200, JSON.parse(out));
-            } catch (e) {
-              sendJSON(res, 500, { error: 'Invalid JSON from multichannel helper', raw: out.slice(0, 200), available: false });
-            }
-          }
-        });
 
         return;
       }
@@ -2880,6 +3559,7 @@ const server =
             {
               error:
                 'api_helper.py not found',
+
               available:
                 false,
             }
@@ -2920,16 +3600,22 @@ const server =
             'python',
             [
               helperPath,
+
               '--subject',
               subject,
+
               '--recording',
               recording,
+
               '--file',
               fileType,
+
               '--component',
               component,
+
               '--samples',
               samples,
+
               '--channels',
               channels,
             ]
@@ -2962,6 +3648,7 @@ const server =
                 {
                   error:
                     'Python helper failed',
+
                   details:
                     err,
                 }
@@ -2971,7 +3658,9 @@ const server =
                 sendJSON(
                   res,
                   200,
-                  JSON.parse(out)
+                  JSON.parse(
+                    out
+                  )
                 );
               } catch (e) {
                 sendJSON(
@@ -2980,6 +3669,7 @@ const server =
                   {
                     error:
                       'Invalid JSON from helper',
+
                     raw:
                       out.slice(
                         0,
@@ -2993,6 +3683,80 @@ const server =
         );
 
         return;
+      }
+
+      // ====================================================
+      // /api/history
+      // ====================================================
+
+      if (pathname === '/api/history') {
+        const user = await getAuthenticatedUser(req);
+        const targetEmail = user?.email || '';
+
+        if (req.method === 'GET') {
+          if (!targetEmail) {
+            sendJSON(res, 401, {
+              success: false,
+              error: 'Please sign in to view your history.'
+            });
+            return;
+          }
+
+          const list = loadHistory(targetEmail);
+          sendJSON(res, 200, { success: true, history: list });
+          return;
+        }
+
+        if (req.method === 'DELETE') {
+          if (!targetEmail) {
+            sendJSON(res, 401, {
+              success: false,
+              error: 'Please sign in to manage your history.'
+            });
+            return;
+          }
+
+          const id = url.searchParams.get('id');
+          if (id) {
+            deleteFromHistory(id, targetEmail);
+            sendJSON(res, 200, { success: true });
+            return;
+          }
+
+          const chunks = [];
+          req.on('data', c => chunks.push(c));
+          req.on('end', () => {
+            try {
+              const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              if (body.id) deleteFromHistory(body.id, targetEmail);
+            } catch (e) { }
+            sendJSON(res, 200, { success: true });
+          });
+          return;
+        }
+
+        if (req.method === 'POST') {
+          if (!targetEmail) {
+            sendJSON(res, 401, {
+              success: false,
+              error: 'Please sign in to manage your history.'
+            });
+            return;
+          }
+
+          const chunks = [];
+          req.on('data', c => chunks.push(c));
+          req.on('end', () => {
+            try {
+              const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              if (body && body.filename) {
+                addToHistory(body, targetEmail);
+              }
+            } catch (e) { }
+            sendJSON(res, 200, { success: true });
+          });
+          return;
+        }
       }
 
       // ====================================================
@@ -3100,16 +3864,8 @@ const server =
   );
 
 // ========================================================
-server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`\n❌ Error: Port ${PORT} is already in use by another process.`);
-    console.error(`To kill the process using port ${PORT} in PowerShell, run:`);
-    console.error(`   Stop-Process -Id (Get-NetTCPConnection -LocalPort ${PORT}).OwningProcess -Force\n`);
-  } else {
-    console.error('Server error:', err);
-  }
-  process.exit(1);
-});
+// START SERVER
+// ========================================================
 
 server.listen(
   PORT,
@@ -3119,7 +3875,7 @@ server.listen(
     );
 
     console.log(
-      '║          NEUROAGENT  v1.0.0              ║'
+      '║          NEUROAGENT v1.0.0              ║'
     );
 
     console.log(
@@ -3127,7 +3883,7 @@ server.listen(
     );
 
     console.log(
-      '║    Agentic EEG Intelligence Dashboard    ║'
+      '║    Agentic EEG Intelligence Dashboard   ║'
     );
 
     console.log(
@@ -3144,8 +3900,6 @@ server.listen(
       PROCESSED_DIR
     );
 
-
-
     console.log(
       'Frontend origin:',
       FRONTEND_ORIGIN
@@ -3156,3 +3910,5 @@ server.listen(
     );
   }
 );
+
+

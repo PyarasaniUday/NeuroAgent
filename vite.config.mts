@@ -1,3 +1,4 @@
+
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
@@ -15,6 +16,9 @@ export default defineConfig({
     include: ['react', 'react-dom', 'react-dom/client'],
   },
   server: {
+    watch: {
+      ignored: ['**/venv/**', '**/.venv/**'],
+    },
     port: 5173,
     proxy: {
       '/api': {
@@ -29,4 +33,3 @@ export default defineConfig({
     chunkSizeWarningLimit: 1500,
   },
 });
-

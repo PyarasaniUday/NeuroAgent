@@ -10,6 +10,7 @@ import {
   LayoutList,
   FileText,
   Download,
+  History,
 } from 'lucide-react';
 
 interface NavItem {
@@ -28,6 +29,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'totalrecord', label: 'Total Record', icon: LayoutList },
   { id: 'reports', label: 'Reports', icon: FileText },
   { id: 'export', label: 'Export', icon: Download },
+  { id: 'history', label: 'History', icon: History },
 ];
 
 export const Sidebar: React.FC = () => {
