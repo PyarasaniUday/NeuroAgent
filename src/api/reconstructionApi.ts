@@ -1,4 +1,4 @@
-import { QualityReport } from '../types';
+import { QualityReport, FrequencyIntelligenceData } from '../types';
 
 const BASE = '/api';
 
@@ -59,4 +59,30 @@ export async function runReconstructionSimulation(
     removed_count: removeList.length,
     snr_improvement: '+12.4 dB',
   };
+}
+
+export async function fetchFrequencyIntelligence(
+  subject = 'S002',
+  recording = 'R01',
+  channel = 'F7'
+): Promise<FrequencyIntelligenceData> {
+  try {
+    const res = await fetch(
+      `${BASE}/frequency-intelligence?subject=${encodeURIComponent(subject)}&recording=${encodeURIComponent(recording)}&channel=${encodeURIComponent(channel)}`,
+      { credentials: 'include' }
+    );
+    const data = await res.json().catch(() => null);
+    if (res.ok && data && data.available) {
+      return data as FrequencyIntelligenceData;
+    }
+    return {
+      available: false,
+      error: data?.error || `Frequency analysis unavailable (${res.status})`,
+    } as FrequencyIntelligenceData;
+  } catch (err) {
+    return {
+      available: false,
+      error: err instanceof Error ? err.message : 'Network error fetching EEG frequency intelligence',
+    } as FrequencyIntelligenceData;
+  }
 }

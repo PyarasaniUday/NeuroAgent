@@ -130,3 +130,84 @@ export interface HistoryRecord {
   flaggedComponents?: string[];
   summary?: string;
 }
+
+export type FrequencyBandId = 'delta' | 'theta' | 'alpha' | 'beta' | 'gamma';
+
+export interface BandDistributionPoint {
+  freq: number;
+  power: number;
+}
+
+export interface BandMetric {
+  abs_power: number;
+  rel_power: number;
+  dominant_freq: number;
+  valid: boolean;
+  effective_fmax: number;
+  distribution?: BandDistributionPoint[];
+}
+
+export interface BandStateMetrics {
+  total_power: number;
+  bands: Record<FrequencyBandId, BandMetric>;
+}
+
+export interface ChannelFrequencyProfile {
+  index: number;
+  name: string;
+  status: 'clean' | 'artifact' | 'review';
+  is_bad: boolean;
+  x: number;
+  y: number;
+  z: number;
+  before: BandStateMetrics;
+  after: BandStateMetrics;
+}
+
+export interface FrequencyBandDefinition {
+  id: FrequencyBandId;
+  name: string;
+  fmin: number;
+  fmax: number;
+  effective_fmax: number;
+  valid: boolean;
+}
+
+export interface FrequencyIntelligenceData {
+  available: boolean;
+  is_simulated?: boolean;
+  error?: string;
+  subject: string;
+  recording: string;
+  sfreq: number;
+  nyquist: number;
+  duration: number;
+  n_channels: number;
+  valid_channels: number;
+  bad_channels: string[];
+  nan_channels: string[];
+  has_reconstructed: boolean;
+  nperseg: number;
+  freq_resolution: number;
+  analyzed_range: [number, number];
+  psd_fmax: number;
+  bands: FrequencyBandDefinition[];
+  recording_summary: {
+    before: BandStateMetrics;
+    after: BandStateMetrics;
+  };
+  channel_summary: {
+    channel: string;
+    before: BandStateMetrics;
+    after: BandStateMetrics;
+  };
+  psd_spectrum: {
+    freqs: number[];
+    mean_raw: number[];
+    mean_clean: number[];
+    channel_raw: number[];
+    channel_clean: number[];
+    selected_channel: string;
+  };
+  channels: ChannelFrequencyProfile[];
+}

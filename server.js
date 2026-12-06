@@ -39,6 +39,7 @@ const { createClient } = require('@supabase/supabase-js');
 const PORT = 3000;
 const PROJECT_ROOT = __dirname;
 const DATA_DIR = path.join(PROJECT_ROOT, 'backend', 'data');
+const RAW_DIR = path.join(DATA_DIR, 'raw');
 const PROCESSED_DIR = path.join(DATA_DIR, 'processed');
 const METADATA_DIR = path.join(DATA_DIR, 'metadata');
 
@@ -2028,6 +2029,25 @@ const server =
           });
         }
 
+        [
+          RAW_DIR,
+          path.join(RAW_DIR, 'EEGc'),
+          path.join(RAW_DIR, 'uploads'),
+        ].forEach(dir => {
+          if (!fs.existsSync(dir)) return;
+          fs.readdirSync(dir).forEach(item => {
+            const subMatch = item.match(/^(S\d{3})$/i);
+            if (subMatch) {
+              subjects.add(subMatch[1].toUpperCase());
+              return;
+            }
+            const edfMatch = item.match(/^(S\d{3})R\d{2}\.edf$/i);
+            if (edfMatch) {
+              subjects.add(edfMatch[1].toUpperCase());
+            }
+          });
+        });
+
         subjects.add('S002');
 
         sendJSON(
@@ -2081,6 +2101,20 @@ const server =
             }
           });
         }
+
+        [
+          path.join(RAW_DIR, subject),
+          path.join(RAW_DIR, 'EEGc', subject),
+          path.join(RAW_DIR, 'uploads'),
+        ].forEach(dir => {
+          if (!fs.existsSync(dir)) return;
+          fs.readdirSync(dir).forEach(f => {
+            const m = f.match(new RegExp(`^${subject}(R\\d{2})\\.edf$`, 'i'));
+            if (m) {
+              recs.add(m[1].toUpperCase());
+            }
+          });
+        });
 
         if (
           subject === 'S002'
@@ -3440,6 +3474,102 @@ const server =
       }
 
       // ====================================================
+      // /api/frequency-intelligence
+      // ====================================================
+
+      if (
+        pathname ===
+        '/api/frequency-intelligence'
+      ) {
+        const helperPath =
+          path.join(
+            PROJECT_ROOT,
+            'api_helper.py'
+          );
+
+        const channel =
+          url.searchParams.get('channel') || 'F7';
+
+        const freqSubject =
+          (url.searchParams.get('subject') || subject || 'S002').toUpperCase();
+
+        const freqRecording =
+          (url.searchParams.get('recording') || recording || 'R01').toUpperCase();
+
+        const py =
+          spawn(
+            'python',
+            [
+              helperPath,
+              '--subject',
+              freqSubject,
+              '--recording',
+              freqRecording,
+              '--file',
+              'frequency',
+              '--channel',
+              channel,
+            ]
+          );
+
+        let out = '';
+        let err = '';
+
+        py.stdout.on(
+          'data',
+          d => {
+            out += d;
+          }
+        );
+
+        py.stderr.on(
+          'data',
+          d => {
+            err += d;
+          }
+        );
+
+        py.on(
+          'close',
+          code => {
+            if (code !== 0) {
+              sendJSON(
+                res,
+                500,
+                {
+                  available: false,
+                  error:
+                    'Frequency intelligence helper failed',
+                  details: err,
+                }
+              );
+            } else {
+              try {
+                sendJSON(
+                  res,
+                  200,
+                  JSON.parse(out)
+                );
+              } catch (e) {
+                sendJSON(
+                  res,
+                  500,
+                  {
+                    available: false,
+                    error:
+                      'Invalid JSON from frequency helper',
+                    raw: out.slice(0, 200),
+                  }
+                );
+              }
+            }
+          }
+        );
+
+        return;
+      }
+
+      // ====================================================
       // /api/channels
       // ====================================================
 
@@ -3530,6 +3660,123 @@ const server =
             }
           }
         );
+
+        return;
+      }
+
+      // ====================================================
+      // /api/multichannel
+      // ====================================================
+
+      if (
+        pathname ===
+        '/api/multichannel'
+      ) {
+        const helperPath =
+          path.join(
+            PROJECT_ROOT,
+            'api_helper.py'
+          );
+
+        if (
+          !fs.existsSync(
+            helperPath
+          )
+        ) {
+          sendJSON(
+            res,
+            503,
+            {
+              error: 'api_helper.py not found',
+              available: false,
+            }
+          );
+          return;
+        }
+
+        const fileType =
+          url.searchParams.get('file') || 'original';
+
+        const allowedTypes = new Set([
+          'original',
+          'edf',
+          'preprocessed',
+          'reconstructed',
+        ]);
+
+        if (!allowedTypes.has(fileType)) {
+          sendJSON(
+            res,
+            400,
+            {
+              error: `Unsupported file type: ${fileType}`,
+              available: false,
+            }
+          );
+          return;
+        }
+
+        const samples =
+          url.searchParams.get('samples') || '600';
+
+        const channels =
+          url.searchParams.get('channels') || 'all';
+
+        const multiSubject =
+          (url.searchParams.get('subject') || subject || 'S002').toUpperCase();
+
+        const multiRecording =
+          (url.searchParams.get('recording') || recording || 'R01').toUpperCase();
+
+        const py =
+          spawn(
+            'python',
+            [
+              helperPath,
+              '--subject',
+              multiSubject,
+              '--recording',
+              multiRecording,
+              '--file',
+              fileType,
+              '--samples',
+              samples,
+              '--channels',
+              channels,
+            ]
+          );
+
+        let out = '';
+        let err = '';
+
+        py.stdout.on('data', d => {
+          out += d;
+        });
+
+        py.stderr.on('data', d => {
+          err += d;
+        });
+
+        py.on('close', code => {
+          if (out.trim()) {
+            try {
+              const parsed = JSON.parse(out);
+              sendJSON(res, 200, parsed);
+              return;
+            } catch (e) {
+              // Fall through to error response below
+            }
+          }
+
+          sendJSON(
+            res,
+            500,
+            {
+              error: err.trim() || `Multichannel helper failed (exit code ${code})`,
+              available: false,
+            }
+          );
+        });
 
         return;
       }
