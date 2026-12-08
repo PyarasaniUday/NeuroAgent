@@ -9,7 +9,7 @@ Does NOT modify any existing backend files or data.
 Usage (called by server.js):
   python api_helper.py --file preprocessed --samples 800 --channels 0,1,2,3,4,5,6,7
   python api_helper.py --file ica --component IC9 --samples 800
-  python api_helper.py --subject S002 --recording R01 --file preprocessed
+  python api_helper.py --subject S002 --recording R01 --file preprocess
 """
 
 import sys
